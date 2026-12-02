@@ -1028,6 +1028,7 @@ const PANELS = {
       <h1>Welcome ${firstName}!</h1>
       ${pendingClientReviewsHTML()}
       ${gettingStartedHTML()}
+      ${loggedIn && window.MMPush ? MMPush.toggleHTML() : ''}
       <div class="trial-banner">
         <div class="trial-top">
           <strong>Free access</strong>
@@ -1190,6 +1191,11 @@ const PANELS = {
 // ---------- Wiring ----------
 const WIRE = {
   overview() {
+    if (loggedIn && window.MMPush) {
+      MMPush.bindToggle(sessionUser.id);
+      // Alerts on by default, as near as a browser allows: ask on first visit.
+      MMPush.maybeAsk(sessionUser.id, { wait: 1500 });
+    }
     panel.querySelectorAll('[data-house-review]').forEach((b) =>
       b.addEventListener('click', () => openHouseReview(b.dataset.houseReview))
     );

@@ -1,9 +1,11 @@
 // Web push on the client: lock-screen alerts for new enquiries.
 //
-// Never prompts on page load. The portal calls MMPush.maybeAsk() after
-// something meaningful (opening a conversation, going live), and even then it
-// shows our own short explainer first; the browser's prompt only appears if
-// they tap "Turn on alerts". Browsers remember a "Block" for good, so a cold
+// Alerts are meant to be on for everyone, but no browser lets a site switch
+// them on by itself - the person must tap Allow once. So the first visit to a
+// portal's home tab asks straight away (MMPush.maybeAsk), as do opening a
+// conversation or going live if that was missed. It always shows our own short
+// explainer first; the browser's prompt only appears if they tap "Turn on
+// alerts". Browsers remember a "Block" for good, so a cold
 // browser prompt that gets declined is a channel lost - the explainer is what
 // protects it.
 //
@@ -16,6 +18,26 @@
 (function () {
   const ASKED = 'mm_push_asked';      // they have seen the explainer once
   const IOS_TIP = 'mm_push_ios_tip';  // they have seen the iOS install tip once
+
+  // Both portals load this file; the words differ by side. Cleaners hear about
+  // new enquiries, customers about their cleaner's replies. The page sets the
+  // side from the session's role (MMPush.configure); cleaner is the default.
+  const COPY = {
+    cleaner: {
+      explainTitle: 'Know the moment an enquiry lands',
+      explainBody: "Customers message one cleaner at a time, so a quick reply usually wins the job. Turn on alerts and new enquiries show up on this device's lock screen. You'll still get the emails as well.",
+      iosTitle: 'Get enquiries on your lock screen',
+      toggleSub: 'New enquiries and messages on your lock screen',
+    },
+    client: {
+      explainTitle: 'Know the moment your cleaner replies',
+      explainBody: "Turn on alerts and replies from cleaners show up on this device's lock screen, so you can book while they're still free. You'll still get the emails as well.",
+      iosTitle: 'Get replies on your lock screen',
+      toggleSub: 'Replies from cleaners on your lock screen',
+    },
+  };
+  let copy = COPY.cleaner;
+  function configure({ role } = {}) { copy = COPY[role] || COPY.cleaner; }
 
   const store = {
     get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -138,7 +160,7 @@
   function showIOSTip() {
     store.set(IOS_TIP, '1');
     const m = modal(`
-      <h2 style="margin-top:0">Get enquiries on your lock screen</h2>
+      <h2 style="margin-top:0">${copy.iosTitle}</h2>
       <p class="muted">On iPhone, alerts only work from the Match Maid app on your home screen,
         not from a Safari tab. It takes ten seconds:</p>
       ${IOS_STEPS}
@@ -149,10 +171,8 @@
   function showExplainer(userId, onDone) {
     store.set(ASKED, '1');
     const m = modal(`
-      <h2 style="margin-top:0">Know the moment an enquiry lands</h2>
-      <p class="muted">Customers message one cleaner at a time, so a quick reply usually wins the job.
-        Turn on alerts and new enquiries show up on this device's lock screen.
-        You'll still get the emails as well.</p>
+      <h2 style="margin-top:0">${copy.explainTitle}</h2>
+      <p class="muted">${copy.explainBody}</p>
       <div class="cp-actions" style="display:flex;gap:0.6rem;flex-wrap:wrap">
         <button class="btn solid" type="button" data-yes>Turn on alerts</button>
         <button class="btn ghost" type="button" data-no>Not now</button>
@@ -175,12 +195,31 @@
     });
   }
 
-  // Called after a meaningful action. Shows at most one thing, at most once.
-  async function maybeAsk(userId) {
-    if (!userId || document.querySelector('.modal-overlay:not([hidden])')) return;
-    const s = await state();
-    if (s === 'ios-install' && !store.get(IOS_TIP)) return showIOSTip();
-    if (s === 'default' && !store.get(ASKED)) return showExplainer(userId);
+  // Called on the first visit to a portal's home tab, and again after a
+  // meaningful action (opening a conversation, going live) in case that first
+  // look was skipped. Shows at most one thing, at most once ever.
+  //
+  // Never on top of something else: an open modal or the setup wizard means
+  // they are busy, so it waits for the next call (the home tab re-renders when
+  // the wizard closes).
+  let asking = false;
+  const busy = () => document.querySelector('.modal-overlay:not([hidden]), .wiz-overlay:not([hidden])');
+  // wait: the home tab paints before the profile has loaded, and the profile is
+  // what decides whether the setup wizard opens. A short pause lets the wizard
+  // claim the screen first instead of opening on top of this.
+  async function maybeAsk(userId, { wait = 0 } = {}) {
+    if (!userId || asking || busy()) return;
+    asking = true;
+    try {
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      const s = await state();
+      if (busy()) return; // something opened while we were checking
+      // Once it's settled either way, redraw the home-tab switch to match.
+      if (s === 'ios-install' && !store.get(IOS_TIP)) return showIOSTip();
+      if (s === 'default' && !store.get(ASKED)) return showExplainer(userId, () => bindToggle(userId));
+    } finally {
+      asking = false;
+    }
   }
 
   // ---- Settings card -------------------------------------------------------
@@ -261,5 +300,52 @@
     });
   }
 
-  window.MMPush = { state, maybeAsk, sync, forget, cardHTML, bindCard };
+  // ---- Home-page toggle ----------------------------------------------------
+  // One switch on each portal's home tab: on = this device gets alerts.
+  // Hidden where push can't work at all, so it never promises what it can't do.
+  const toggleHTML = () => '<div class="push-toggle" data-push-toggle hidden></div>';
+
+  async function bindToggle(userId) {
+    const box = document.querySelector('[data-push-toggle]');
+    if (!box || !userId) return;
+    const s = await state();
+    if (s === 'off' || s === 'unsupported') return;
+    const on = s === 'granted' && !!(await currentSubscription().catch(() => null));
+    const blocked = s === 'denied';
+    const sub = blocked
+      ? 'Blocked in your browser settings. Allow notifications for Match Maid there, then reload.'
+      : s === 'ios-install' ? 'On iPhone, add Match Maid to your home screen first.' : copy.toggleSub;
+
+    box.innerHTML = `
+      <div class="push-toggle-text">
+        <strong>Lock-screen alerts</strong>
+        <span class="muted" data-sub>${sub}</span>
+      </div>
+      <button class="push-switch" type="button" role="switch" aria-checked="${on}"
+        aria-label="Lock-screen alerts on this device" ${blocked ? 'disabled' : ''}><span></span></button>`;
+    box.hidden = false;
+
+    const btn = box.querySelector(".push-switch");
+    const subEl = box.querySelector('[data-sub]');
+    btn.addEventListener('click', async () => {
+      if (s === 'ios-install') { showIOSTip(); return; }
+      btn.disabled = true;
+      try {
+        if (btn.getAttribute('aria-checked') === 'true') {
+          await forget(userId);
+        } else {
+          store.set(ASKED, '1'); // asked here, so the explainer never needs to
+          const perm = await Notification.requestPermission();
+          if (perm === 'granted') await subscribe(userId);
+        }
+      } catch {
+        subEl.textContent = "Couldn't change that. Please try again.";
+        btn.disabled = false;
+        return;
+      }
+      bindToggle(userId); // redraw from the real state, not from what we hoped
+    });
+  }
+
+  window.MMPush = { configure, state, maybeAsk, sync, forget, cardHTML, bindCard, toggleHTML, bindToggle };
 })();

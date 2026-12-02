@@ -13,6 +13,7 @@ import {
   sendVerificationDecisionEmail, sendVerificationPendingEmail,
   sendNudgeEmail, sendPreLaunchUpdateEmail, sendNewMessageEmail,
   sendReviewRequestEmail, sendCleanerReviewEmail, sendUnansweredEnquiryEmail, sendTryAnotherCleanerEmail, sendPasswordResetEmail,
+  sendUnreadReminderEmail,
 } from './email.js';
 // The price floors live in their own module so the maintenance scripts can read
 // the same numbers this file enforces - importing server.js would start a
@@ -24,6 +25,10 @@ import {
   pushEnabled, vapidPublicKey, CHANNELS, notifyChannel, saveSubscription, removeSubscription,
   deviceCount, sendPush, pushThenDecideEmail, logNotification, ensurePushSchema,
 } from './push.mjs';
+import {
+  RANKING, scoreCleaner, rankWithRotation, rotationSeed, median, haversineKm,
+} from './ranking.mjs';
+import { logSearch, sendRateInsights } from './rate-insights.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const publicDir = join(here, '..'); // project root holds index.html etc.
@@ -481,8 +486,9 @@ const CAPACITY_LIMIT = Number(process.env.CAPACITY_LIMIT) || 10;
 // score: enough to settle a tie between two comparable listings, not enough to
 // put a badly-matched cleaner above a well-matched one. Saturating at three
 // stops the scheme turning into a leaderboard the biggest agency always wins.
-const COMMUNITY_BOOST_MAX = 0.06;
-const COMMUNITY_BOOST_AT = 3;
+// Both now live in RANKING.bonuses (server/ranking.mjs) with the rest of the
+// search weights; the referral card reads the threshold from here.
+const COMMUNITY_BOOST_AT = RANKING.bonuses.communityAt;
 
 // --- Referrals --------------------------------------------------------------
 // A cleaner earns $20 of credit toward future payments for every cleaner they
@@ -945,12 +951,30 @@ app.post('/api/login', async (req, res) => {
     }
 
     await ensureProfile(user.id, user.role);
+    stampLogin(user.id);
     res.json({ user: publicUser(user) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Something went wrong. Try again.' });
   }
 });
+
+// --- Last login -------------------------------------------------------------
+// One of the "recently active" signals in search ranking (see ranking.mjs).
+// Only stamped on a real sign-in - a password or Google check - so it can't be
+// nudged by anything that merely names a user id. Same lazy column pattern as
+// the reset columns below: no separate migration to forget to run.
+let activityColumnReady = null;
+function ensureActivityColumn() {
+  activityColumnReady ??= query('alter table users add column if not exists last_login_at timestamptz')
+    .catch((err) => { activityColumnReady = null; throw err; });
+  return activityColumnReady;
+}
+function stampLogin(userId) {
+  ensureActivityColumn()
+    .then(() => query('update users set last_login_at = now() where id = $1', [userId]))
+    .catch((err) => console.error('last_login_at stamp failed:', err.message));
+}
 
 // --- Auth: forgot / reset password -----------------------------------------
 // A link, not a code: the person may open the email on their phone having asked
@@ -1110,6 +1134,7 @@ app.post('/api/auth/google', async (req, res) => {
       if (gate) return res.status(403).json(gate);
     }
     await ensureProfile(user.id, user.role);
+    stampLogin(user.id);
     res.json({ user: publicUser(user) });
   } catch (err) {
     console.error(err);
@@ -3366,12 +3391,11 @@ async function notifyNewMessage({ conversationId, senderUserId, kind }) {
     [conversationId, senderUserId]
   );
 
-  // Only the cleaner portal can open a thread from a link so far; a customer's
-  // push lands on their portal's front page.
+  // Tapping the alert opens this thread in whichever portal the recipient uses.
   const { needEmail, push } = await pushThenDecideEmail(recipientId, {
     title: 'Match Maid',
     body: 'You have a new message, tap to read it',
-    url: toCleaner ? `/maid?c=${encodeURIComponent(conversationId)}` : '/customer',
+    url: `${toCleaner ? '/maid' : '/customer'}?c=${encodeURIComponent(conversationId)}`,
     tag: `conv-${conversationId}`,
   }, { kind: 'message', conversationId });
 
@@ -3468,10 +3492,14 @@ app.post('/api/push/test', async (req, res) => {
   if (!UUID_RE.test(String(userId || ''))) return res.status(400).json({ error: 'userId is required.' });
   if (!pushEnabled()) return res.status(503).json({ error: 'Push is not configured on this server.' });
   try {
+    // Worded for the side they're on: cleaners hear about enquiries,
+    // customers about replies.
+    const { rows } = await query('select role from users where id = $1', [userId]);
+    const isClient = rows[0]?.role === 'client';
     const r = await sendPush(userId, {
       title: 'Match Maid',
-      body: 'Alerts are on. New enquiries will show up here.',
-      url: '/maid',
+      body: isClient ? 'Alerts are on. Replies from cleaners will show up here.' : 'Alerts are on. New enquiries will show up here.',
+      url: isClient ? '/customer' : '/maid',
       tag: 'test',
     }, { kind: 'test' });
     res.json(r);
@@ -4139,7 +4167,7 @@ const CHASER_AFTER_DAYS = [1, 3, 7];
 async function sweepEnquiryChasers({ send = false } = {}) {
   const { rows } = await query(
     `select c.id as conversation_id, c.chaser_count,
-            mu.email as cleaner_email, mu.country,
+            mu.id as cleaner_user_id, mu.email as cleaner_email, mu.country,
             coalesce(nullif(cp.business_name, ''), mu.full_name) as cleaner_name,
             clu.full_name as client_name,
             st.name as service, s.name as suburb,
@@ -4198,20 +4226,36 @@ async function sweepEnquiryChasers({ send = false } = {}) {
   }
 
   for (const r of due) {
-    const res = await sendUnansweredEnquiryEmail({
-      to: r.cleaner_email,
-      cleanerName: r.cleaner_name,
-      clientName: r.client_name,
-      service: r.service || '',
-      suburb: r.suburb || '',
-      message: r.message || '',
-      waitingDays: Math.floor(Number(r.waiting_days) || 0),
-      step: r.chaser_count,
-      country: r.country,
-    });
-    // Counted only once it has actually gone, so a failed send is retried
-    // tomorrow rather than burning one of the three.
-    if (res && res.ok) {
+    // Lock screen as well as inbox, per their alert settings. No names in the
+    // push - see sendPush().
+    const { needEmail, push } = await pushThenDecideEmail(r.cleaner_user_id, {
+      title: 'Match Maid',
+      body: r.suburb ? `A customer in ${r.suburb} is waiting on your reply` : 'A customer is waiting on your reply',
+      url: `/maid?c=${encodeURIComponent(r.conversation_id)}`,
+      tag: `conv-${r.conversation_id}`,
+    }, { kind: 'enquiry_chaser', conversationId: r.conversation_id });
+    let res = null;
+    if (needEmail) {
+      res = await sendUnansweredEnquiryEmail({
+        to: r.cleaner_email,
+        cleanerName: r.cleaner_name,
+        clientName: r.client_name,
+        service: r.service || '',
+        suburb: r.suburb || '',
+        message: r.message || '',
+        waitingDays: Math.floor(Number(r.waiting_days) || 0),
+        step: r.chaser_count,
+        country: r.country,
+      });
+      await logNotification({
+        userId: r.cleaner_user_id, channel: 'email', kind: 'enquiry_chaser', conversationId: r.conversation_id,
+        status: res?.ok ? 'sent' : res?.skipped ? 'skipped' : 'failed',
+        detail: res?.ok ? null : JSON.stringify(res),
+      });
+    }
+    // Counted only once something has actually gone, so a failed send is
+    // retried tomorrow rather than burning one of the three.
+    if ((res && res.ok) || push.delivered > 0) {
       await query(
         'update conversations set chaser_count = chaser_count + 1, chaser_last_at = now() where id = $1',
         [r.conversation_id]
@@ -4314,6 +4358,139 @@ async function sweepCustomerRedirects({ send = false } = {}) {
   return { ...report, dryRun: false };
 }
 
+// Reminds anyone - cleaner or customer - who has left messages unread for over
+// a day. The new-message alert fires once, at send time; if that one is missed,
+// the thread sits there with a real person waiting and nothing ever says so.
+//
+// Once per unread batch: the stamp is compared with the oldest unread message,
+// so a reminder goes out, and the next one only after they have read the thread
+// and something new has then sat unread for a day. Never a daily nag.
+//
+// Leaves out the cleaner who has never replied in a thread at all: that is the
+// enquiry chaser's job above (days 1, 3 and 7, worded for a first enquiry), and
+// two reminders about one enquiry on the same morning would be one too many.
+//
+// Capped at a fortnight so the first run doesn't dig up long-dead threads.
+const UNREAD_REMIND_AFTER_HOURS = 24;
+const UNREAD_REMIND_MAX_DAYS = 14;
+
+// Created on first use rather than by a migrate script; see push.mjs for why.
+let unreadReminderSchema = null;
+function ensureUnreadReminderSchema() {
+  unreadReminderSchema ??= (async () => {
+    await query('alter table conversations add column if not exists unread_reminded_cleaner_at timestamptz');
+    await query('alter table conversations add column if not exists unread_reminded_client_at timestamptz');
+  })().catch((err) => { unreadReminderSchema = null; throw err; });
+  return unreadReminderSchema;
+}
+
+async function sweepUnreadReminders({ send = false } = {}) {
+  await ensureUnreadReminderSchema();
+  const { rows } = await query(
+    `with sides as (
+       select c.id as conversation_id, 'cleaner' as side,
+              mu.id as user_id, mu.email, mu.country, mu.status, mu.removed_at,
+              mu.full_name as to_name, clu.full_name as from_name,
+              c.unread_reminded_cleaner_at as reminded_at,
+              exists (select 1 from messages m
+                       where m.conversation_id = c.id and m.sender_user_id = mu.id
+                         and coalesce(m.kind, 'text') = 'text') as has_replied
+         from conversations c
+         join cleaner_profiles cp on cp.id = c.cleaner_id
+         join users mu on mu.id = cp.user_id
+         join client_profiles lp on lp.id = c.client_id
+         join users clu on clu.id = lp.user_id
+       union all
+       select c.id, 'client',
+              clu.id, clu.email, clu.country, clu.status, clu.removed_at,
+              clu.full_name, coalesce(nullif(cp.business_name, ''), mu.full_name),
+              c.unread_reminded_client_at,
+              true
+         from conversations c
+         join cleaner_profiles cp on cp.id = c.cleaner_id
+         join users mu on mu.id = cp.user_id
+         join client_profiles lp on lp.id = c.client_id
+         join users clu on clu.id = lp.user_id
+     )
+     select s.*, u.unread, u.oldest, u.last_body,
+            extract(epoch from (now() - u.oldest)) / 86400 as waiting_days
+       from sides s
+       join lateral (
+         select count(*)::int as unread, min(m.sent_at) as oldest,
+                (array_agg(m.body order by m.sent_at desc)
+                   filter (where coalesce(m.kind, 'text') = 'text'))[1] as last_body
+           from messages m
+          where m.conversation_id = s.conversation_id
+            and m.sender_user_id <> s.user_id
+            and m.read_at is null and ${NOTIFIABLE_KINDS}
+       ) u on u.unread > 0
+      where s.status = 'active' and s.removed_at is null
+        and s.has_replied
+        and u.oldest < now() - make_interval(hours => $1)
+        and u.oldest > now() - make_interval(days => $2)
+        and (s.reminded_at is null or s.reminded_at < u.oldest)`,
+    [UNREAD_REMIND_AFTER_HOURS, UNREAD_REMIND_MAX_DAYS]
+  );
+
+  const report = {
+    due: rows.length,
+    sent: 0,
+    failed: [],
+    threads: rows.map((r) => ({
+      to: r.side,
+      name: r.to_name,
+      from: r.from_name,
+      unread: r.unread,
+      waitingDays: Math.floor(Number(r.waiting_days) || 0),
+    })),
+  };
+  if (!send || !rows.length) return { ...report, dryRun: !send };
+
+  for (const r of rows) {
+    const toCleaner = r.side === 'cleaner';
+    const portal = toCleaner ? '/maid' : '/customer';
+    const c = encodeURIComponent(r.conversation_id);
+    // No names or message text on the lock screen - see sendPush().
+    const { needEmail, push } = await pushThenDecideEmail(r.user_id, {
+      title: 'Match Maid',
+      body: r.unread === 1
+        ? 'You have an unread message waiting, tap to read it'
+        : `You have ${r.unread} unread messages waiting, tap to read them`,
+      url: `${portal}?c=${c}`,
+      tag: `conv-${r.conversation_id}`,
+    }, { kind: 'unread_reminder', conversationId: r.conversation_id });
+
+    let res = null;
+    if (needEmail && r.email) {
+      res = await sendUnreadReminderEmail({
+        to: r.email,
+        toName: r.to_name,
+        fromName: r.from_name,
+        unread: r.unread,
+        waitingDays: Math.floor(Number(r.waiting_days) || 0),
+        body: r.last_body || '',
+        portal: `${portal}?c=${c}`,
+        country: r.country,
+      });
+      await logNotification({
+        userId: r.user_id, channel: 'email', kind: 'unread_reminder', conversationId: r.conversation_id,
+        status: res?.ok ? 'sent' : res?.skipped ? 'skipped' : 'failed',
+        detail: res?.ok ? null : JSON.stringify(res),
+      });
+    }
+    // Stamped only once something has actually gone, so a failed send is
+    // retried tomorrow.
+    if ((res && res.ok) || push.delivered > 0) {
+      const col = toCleaner ? 'unread_reminded_cleaner_at' : 'unread_reminded_client_at';
+      await query(`update conversations set ${col} = now() where id = $1`, [r.conversation_id]);
+      report.sent += 1;
+    } else {
+      report.failed.push({ to: r.side, name: r.to_name, res, push });
+    }
+  }
+  return { ...report, dryRun: false };
+}
+
 // Dry-run unless send=1, like every other task here: the safe call is the one
 // that tells you what would happen.
 app.post('/api/tasks/enquiry-chasers', async (req, res) => {
@@ -4326,7 +4503,16 @@ app.post('/api/tasks/enquiry-chasers', async (req, res) => {
     console.log(`enquiry chasers: ${report.unanswered} unanswered, ${report.due} due, ${report.sent} sent${report.dryRun ? ' (dry run)' : ''}`);
     const customers = await sweepCustomerRedirects({ send });
     console.log(`customer redirects: ${customers.due} due, ${customers.sent} sent${customers.dryRun ? ' (dry run)' : ''}`);
-    res.json({ ...report, customers });
+    // Its own try: a failure here must not hide the two reports above.
+    let unread;
+    try {
+      unread = await sweepUnreadReminders({ send });
+      console.log(`unread reminders: ${unread.due} due, ${unread.sent} sent${unread.dryRun ? ' (dry run)' : ''}`);
+    } catch (err) {
+      console.error('[unread reminders]', err);
+      unread = { error: 'Could not sweep unread messages.' };
+    }
+    res.json({ ...report, customers, unread });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Could not sweep the unanswered enquiries.' });
@@ -4340,6 +4526,26 @@ app.post('/api/tasks/enquiry-chasers', async (req, res) => {
 // script alone could be written and never actually run. Same guard as the other
 // tasks, and the same dry-run-by-default rule as the nudges below: nothing is
 // sent unless the caller passes send=1, so the safe call is the informative one.
+// Rate insights (server/rate-insights.mjs): tells a cleaner priced above what
+// the most-enquired cleaners in their area charge, with how many people are
+// looking there. Dry run unless ?send=1. Safe to schedule: each cleaner hears
+// it at most once per RATE_INSIGHTS.everyDays, and opting out of nudges
+// excludes them.
+app.post('/api/tasks/rate-insights', async (req, res) => {
+  if (!process.env.CRON_SECRET)
+    return res.status(503).json({ error: 'CRON_SECRET is not set on this server.' });
+  if (!cronAuthorised(req)) return res.status(403).json({ error: 'Forbidden.' });
+  try {
+    const send = String(req.query.send ?? req.body?.send ?? '') === '1';
+    const report = await sendRateInsights({ send, notAdminSql: notAdminListing('cp'), unsubUrlFor });
+    console.log(`rate insights: ${report.due} due, ${report.sent} sent${report.dryRun ? ' (dry run)' : ''}`);
+    res.json(report);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Could not run rate insights.' });
+  }
+});
+
 app.post('/api/tasks/underpriced-notices', async (req, res) => {
   if (!process.env.CRON_SECRET)
     return res.status(503).json({ error: 'CRON_SECRET is not set on this server.' });
@@ -5047,14 +5253,93 @@ async function reviewBreakdown(cleanerId) {
   };
 }
 
+// --- Ranking signals --------------------------------------------------------
+// Per-cleaner behaviour the Recommended score uses, for the cleaners in one
+// search: how often and how fast they answer enquiries, how many they are
+// sitting on untouched, how many cleans they have done, and when they were last
+// active. One query for the whole result set.
+//
+// "Replied" is the first sign the cleaner saw the enquiry: their first message
+// in its conversation or their first status change, whichever came first.
+async function rankingSignals(ids) {
+  const out = new Map();
+  if (!ids.length) return out;
+  const R = RANKING.responsiveness;
+  const { rows } = await query(
+    `with e as (
+       select e.cleaner_id, e.created_at, e.status, e.scheduled_on,
+              least(e.responded_at, (
+                select min(m.sent_at) from conversations c
+                  join messages m on m.conversation_id = c.id
+                 where c.enquiry_id = e.id and m.sender_user_id = cp.user_id
+              )) as first_reply
+         from enquiries e
+         join cleaner_profiles cp on cp.id = e.cleaner_id
+        where e.cleaner_id = any($1::uuid[])
+     )
+     select cp.id,
+            count(e.*) filter (where e.created_at > now() - make_interval(days => $2)
+                                 and (e.first_reply is not null or e.created_at < now() - make_interval(hours => $3)))::int as enquiries,
+            count(e.*) filter (where e.created_at > now() - make_interval(days => $2)
+                                 and e.first_reply is not null)::int as replied,
+            percentile_cont(0.5) within group (order by extract(epoch from (e.first_reply - e.created_at)) / 3600)
+              filter (where e.created_at > now() - make_interval(days => $2) and e.first_reply is not null) as median_hours,
+            count(e.*) filter (where e.status = 'new' and e.first_reply is null
+                                 and e.created_at > now() - make_interval(days => $4))::int as unactioned,
+            count(e.*) filter (where e.status = 'accepted' and e.scheduled_on < current_date)::int as completed,
+            greatest(
+              u.last_login_at,
+              cp.updated_at,
+              max(e.first_reply),
+              (select max(m.sent_at) from messages m where m.sender_user_id = cp.user_id)
+            ) as last_active
+       from cleaner_profiles cp
+       join users u on u.id = cp.user_id
+       left join e on e.cleaner_id = cp.id
+      where cp.id = any($1::uuid[])
+      group by cp.id, u.id`,
+    [ids, R.windowDays, R.graceHours, RANKING.busyCap.staleDays]
+  );
+  for (const r of rows) {
+    out.set(r.id, {
+      enquiries: r.enquiries,
+      replied: r.replied,
+      medianReplyHours: r.median_hours == null ? null : Number(r.median_hours),
+      unactioned: r.unactioned,
+      completed: r.completed,
+      lastActiveAt: r.last_active,
+    });
+  }
+  return out;
+}
+
+// The platform-wide average star rating: what the Bayesian rating pulls every
+// cleaner toward until they have reviews of their own. Weighted by review
+// count, so it is the average review, not the average cleaner. Cached briefly;
+// it moves slowly and every search needs it.
+let meanRatingCache = { at: 0, value: null };
+async function platformMeanRating() {
+  if (Date.now() - meanRatingCache.at < 10 * 60 * 1000 && meanRatingCache.value != null) return meanRatingCache.value;
+  const { rows } = await query(
+    `select sum(avg_rating * review_count)::float / nullif(sum(review_count), 0) as mean
+       from cleaner_profiles where review_count > 0 and avg_rating > 0`
+  );
+  const value = rows[0]?.mean ?? RANKING.rating.fallbackMean;
+  meanRatingCache = { at: Date.now(), value };
+  return value;
+}
+
 // --- Relevance match ------------------------------------------------------
-// Rank active cleaners in a suburb by how well they fit the customer's
-// preferences: service coverage, availability overlap, a fair price within the
-// budget/rate ranges, and rating. Suburb is the only hard filter (plus any
-// requested verification badges). Best-first, relevance falls away gradually.
+// Rank active cleaners in a suburb for the customer's search. Suburb is the
+// only hard filter (plus any requested verification badges and products);
+// everything else feeds the Recommended score in server/ranking.mjs - fit to
+// the search, quality, responsiveness, proximity, profile, activity and a
+// small "sensible price for the area" term - and near-equal scores share the
+// top of the page in rotation. Price-sorting is the customer's choice in the
+// browser, never the default.
 app.post('/api/match', async (req, res) => {
   try {
-    const { suburb, suburbs, town, services, budgetMin, budgetMax, verif, durationHours, slots, products, baseService } = req.body ?? {};
+    const { suburb, suburbs, town, services, budgetMin, budgetMax, verif, durationHours, slots, products, baseService, seed, explain } = req.body ?? {};
     // Accept a single suburb or a list (a whole-city search sends all its suburbs).
     const subList = Array.isArray(suburbs) && suburbs.length ? suburbs : suburb ? [suburb] : [];
     if (!subList.length) return res.status(400).json({ error: 'A suburb is required.' });
@@ -5087,6 +5372,13 @@ app.post('/api/match', async (req, res) => {
         cp.avg_rating, cp.review_count, cp.addons,
         cp.id_verified, cp.police_verified, cp.insurance_verified, cp.brings_products,
         cp.service_surcharges,
+        -- Ranking signals (see server/ranking.mjs).
+        cp.profile_photo_url is not null and cp.profile_photo_url <> '' as has_photo,
+        cp.bio, cp.created_at as listed_at,
+        -- The centre of their patch: the map circle when they drew one, else
+        -- their base suburb, else the middle of the searched suburbs they cover.
+        coalesce(cp.service_lat, (select b.lat from suburbs b where b.id = cp.base_suburb_id), avg(s.lat)) as centre_lat,
+        coalesce(cp.service_lng, (select b.lng from suburbs b where b.id = cp.base_suburb_id), avg(s.lng)) as centre_lng,
         (cp.featured_until is not null and cp.featured_until > now()) as is_featured,
         (
           select count(*) from enquiries e
@@ -5126,9 +5418,22 @@ app.post('/api/match', async (req, res) => {
       group by cp.id, u.id`;
 
     const country = reqCountry(req);
-    const { rows } = await query(sql, [subList, days, starts, country, townRegion(country, town)]);
+    const region = townRegion(country, town);
+    // Counted for the "X people searched in your area" line in rate insights.
+    logSearch({ country, region, suburbs: subList, service: wantedBase, visitor: typeof seed === 'string' ? seed : null });
+    await ensureActivityColumn();
+    const { rows } = await query(sql, [subList, days, starts, country, region]);
+    const signals = await rankingSignals(rows.map((r) => r.id));
+    const globalMean = await platformMeanRating();
+    // Where the customer is: the middle of the searched suburbs. For a whole-
+    // city search that is the city centre, which is a fair "closer is better".
+    const area = (await query(
+      `select avg(lat)::float as lat, avg(lng)::float as lng from suburbs
+        where name = any($1) and country = $2 and ($3::text is null or region = $3) and lat is not null`,
+      [subList, country, region]
+    )).rows[0];
 
-    const results = rows
+    const candidates = rows
       .map((r) => {
         const badges = { id: r.id_verified, police: r.police_verified, insurance: r.insurance_verified };
         if (reqVerif.some((b) => !badges[b])) return null; // must hold requested verifications
@@ -5195,19 +5500,30 @@ app.post('/api/match', async (req, res) => {
           else if (cMin > bMax) { fair = cMin; priceScore = Math.max(0, 1 - (cMin - bMax) / bMax); }
           else { fair = cMax; priceScore = 1; }
         }
-        const ratingScore = (Number(r.avg_rating) || 0) / 5;
-        // Bringing customers onto Match Maid lifts a listing. Deliberately
-        // small and capped: it is a thank-you that can break a tie, never a way
-        // to buy the top of the page over being the right cleaner for the job.
-        // The four real signals still decide the order between any two
-        // listings more than a page of referrals could.
-        const communityBonus =
-          (Math.min(Number(r.community_referrals) || 0, COMMUNITY_BOOST_AT) / COMMUNITY_BOOST_AT) *
-          COMMUNITY_BOOST_MAX;
-        const score = Math.min(
-          100,
-          Math.round(100 * (0.35 * serviceScore + 0.3 * availScore + 0.2 * priceScore + 0.15 * ratingScore + communityBonus))
-        );
+        // Everything the Recommended score needs (server/ranking.mjs). Scored
+        // after this map, once the area's median rate is known.
+        const sig = signals.get(r.id) || {};
+        const rankInput = {
+          serviceFit: serviceScore,
+          availabilityFit: availScore,
+          budgetFit: priceScore,
+          rate: rateIsExact ? rateForService : null,
+          distanceKm: haversineKm(area, { lat: r.centre_lat, lng: r.centre_lng }),
+          avgRating: Number(r.avg_rating) || 0,
+          reviewCount: Number(r.review_count) || 0,
+          completedCleans: sig.completed || 0,
+          enquiries: sig.enquiries || 0,
+          replied: sig.replied || 0,
+          medianReplyHours: sig.medianReplyHours,
+          hasPhoto: !!r.has_photo,
+          bio: r.bio,
+          badges,
+          lastActiveAt: sig.lastActiveAt,
+          listedAt: r.listed_at,
+          communityReferrals: Number(r.community_referrals) || 0,
+          featured: !!r.is_featured,
+          unactioned: sig.unactioned || 0,
+        };
         const atCapacity = Number(r.active_load) >= CAPACITY_LIMIT;
         return {
           id: r.id,
@@ -5233,20 +5549,51 @@ app.post('/api/match', async (req, res) => {
           offered: offeredReq,
           missing: reqServices.filter((s) => !offered.includes(s)),
           matched,
-          score,
-          tier: score >= 75 ? 'great' : score >= 50 ? 'good' : 'low',
+          // How quickly they usually reply, shown on the card. Only once there
+          // is enough history for the number to mean something.
+          responseHours: (sig.replied || 0) >= 2 && sig.medianReplyHours != null
+            ? Math.round(sig.medianReplyHours * 10) / 10 : null,
+          responseRate: (sig.enquiries || 0) >= 3 ? Math.round((100 * sig.replied) / sig.enquiries) : null,
+          _rank: rankInput,
         };
       })
-      .filter(Boolean)
-      // Cleaners with spare capacity come before those at capacity, so a busy
-      // listing can't keep hoovering up every request — others get a turn.
-      .sort((a, b) =>
-        Number(a.atCapacity) - Number(b.atCapacity) ||
-        b.score - a.score ||
-        Number(b.featured) - Number(a.featured) ||
-        b.rating - a.rating);
+      .filter(Boolean);
 
-    res.json({ results });
+    // "Reasonable for the area" = near the median of what the other cleaners in
+    // this same search charge for this same clean. Too few of them and there is
+    // no meaningful median, so only the customer's budget counts.
+    const peerRates = candidates.map((c) => c._rank.rate).filter((x) => x != null);
+    const areaMedian = peerRates.length >= RANKING.price.minPeers ? median(peerRates) : null;
+    const now = new Date();
+    for (const c of candidates) {
+      const s = scoreCleaner(c._rank, { globalMean, areaMedian, now });
+      c.score = Math.round(s.score);
+      c.tier = s.tier;
+      c.isNew = s.isNew;
+      c.busy = s.busy;
+      // Component breakdown, for tuning on a dev server only - it would tell
+      // anyone how every competitor scores.
+      if (explain && process.env.NODE_ENV !== 'production') c.why = { ...s.parts, ...s.adjustments, exact: s.score };
+      delete c._rank;
+    }
+
+    // Best-first, then shuffled within bands of near-equal scores so the top
+    // spot is shared (RANKING.rotation). Cleaners at capacity stay below those
+    // with room whatever their score, so a busy listing can't keep hoovering
+    // up every request.
+    const results = rankWithRotation(
+      candidates,
+      rotationSeed({
+        country,
+        visitor: typeof seed === 'string' ? seed : '',
+        search: [country, region || '', subList.slice().sort().join(','), wantedBase || ''].join('/'),
+        now,
+      }),
+      RANKING,
+      (c) => Number(c.atCapacity)
+    );
+
+    res.json({ results, sort: 'recommended' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Match failed.' });

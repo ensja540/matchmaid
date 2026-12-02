@@ -1,0 +1,42 @@
+name: Rate insights
+
+# Weekly. Tells a cleaner priced above what the most-enquired cleaners in their
+# area charge, with how many people are looking there (server/rate-insights.mjs).
+#
+# The scheduled run sends for real. That is safe because of what the endpoint
+# guarantees: each cleaner hears it at most once every 30 days, only when their
+# area has enough enquiries for a fair range, and opting out of nudges excludes
+# them. Run it by hand unticked to see who would get it (a dry run).
+#
+# 21:00 UTC Monday = Tuesday 9am NZST / 10am NZDT - a day after the nudges, so
+# nobody gets two mails from us on the same morning.
+on:
+  schedule:
+    - cron: '0 21 * * 1'
+  workflow_dispatch:
+    inputs:
+      send:
+        description: Actually send (unticked = dry run, sends nothing)
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send (or dry-run) rate insights
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          # A scheduled run has no inputs, so SEND has to default explicitly.
+          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::CRON_SECRET repository secret is not set"
+            exit 1
+          fi
+          QS=""
+          if [ "$SEND" = "true" ]; then QS="?send=1"; echo "::warning::SENDING REAL EMAIL"; else echo "Dry run - nothing will be sent."; fi
+          curl -sS --fail-with-body --max-time 120 \
+            -X POST "https://matchmaid.onrender.com/api/tasks/rate-insights$QS" \
+            -H "x-cron-secret: $CRON_SECRET"

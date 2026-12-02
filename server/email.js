@@ -269,6 +269,37 @@ Nothing else has changed - your profile, your areas and your messages are all st
 
 // --- Email: a document is waiting for review (to the admin) ----------------
 // Goes to ADMIN_EMAIL so there is no need to keep checking the admin page.
+// Monthly at most (see rate-insights.mjs). Facts about the cleaner's own area,
+// not advice: how many households are looking, what the cleaners getting the
+// most enquiries there charge, and what this cleaner charges. It is only sent
+// when they are above that range, but it deliberately does not say "lower your
+// price" - the decision, and the reasons for charging more, are theirs.
+//
+// demand: { count, days, unit: 'searches' | 'households' }
+export async function sendRateInsightEmail({ to, name, areaLabel, demand, low, high, rate, service, unsubUrl, country }) {
+  const hi = name ? `Hi ${escapeHtml(String(name).split(' ')[0])},` : 'Hi,';
+  const cur = country === 'AU' ? 'A$' : '$';
+  const range = low === high ? `${cur}${low}/hr` : `${cur}${low}&ndash;${cur}${high}/hr`;
+  const rangeText = low === high ? `${cur}${low}/hr` : `${cur}${low}-${cur}${high}/hr`;
+  const svc = service ? ` for a ${service} clean` : '';
+  const demandLine = demand && demand.count > 0
+    ? demand.unit === 'searches'
+      ? `There were <strong>${demand.count} searches</strong> for a cleaner in ${escapeHtml(areaLabel)} in the last ${demand.days} days.`
+      : `<strong>${demand.count} household${demand.count === 1 ? '' : 's'}</strong> contacted cleaners in ${escapeHtml(areaLabel)} in the last ${demand.days} days.`
+    : '';
+  const demandText = demandLine.replace(/<[^>]+>/g, '');
+  const html = shell(`
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">${hi}</p>
+    ${demandLine ? `<p style="font-size:15px;line-height:1.6;margin:0 0 16px">${demandLine}</p>` : ''}
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">The cleaners getting the most enquiries there charge <strong>${range}</strong>${escapeHtml(svc)}. Your rate is <strong>${cur}${rate}/hr</strong>.</p>
+    <p style="font-size:15px;line-height:1.6;margin:0 0 20px">Price is only one part of what customers weigh up &mdash; reviews, quick replies and a complete profile count too. If you want to review your rate, or anything else on your listing, it only takes a minute.</p>
+    <p style="margin:0 0 8px"><a href="${APP_URL}/maid" style="display:inline-block;background:#14b8a6;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:10px">See my listing</a></p>`, unsubUrl, country);
+  const text = `${name ? String(name).split(' ')[0] + ',\n\n' : ''}${demandText ? demandText + '\n\n' : ''}The cleaners getting the most enquiries there charge ${rangeText}${svc}. Your rate is ${cur}${rate}/hr.
+
+Price is only one part of what customers weigh up - reviews, quick replies and a complete profile count too. If you want to review your rate, or anything else on your listing, it only takes a minute: ${APP_URL}/maid${unsubUrl ? `\n\nUnsubscribe: ${unsubUrl}` : ''}`;
+  return sendEmail({ to, subject: `What cleaners in ${areaLabel} are charging`, html, text });
+}
+
 export async function sendVerificationPendingEmail({ to, cleanerName, cleanerEmail, type, hasSelfie }) {
   const what = VERIF_LABEL[type] || 'document';
   const html = shell(`
@@ -302,6 +333,33 @@ export async function sendNewMessageEmail({ to, toName, fromName, body, portal, 
     <p style="font-size:13px;line-height:1.6;color:#8a8a8a;margin:16px 0 0">We'll only email you once about this conversation until you have read it, so a quick back-and-forth won't fill your inbox.</p>`, null, country);
   const text = `${toName ? String(toName).split(' ')[0] + ',\n\n' : ''}${fromName || 'Someone'} has sent you a message on Match Maid.${preview ? `\n\n"${preview}"` : ''}\n\nReply: ${APP_URL}${portal || '/customer'}`;
   return sendEmail({ to, subject: `New message from ${fromName || 'a Match Maid user'}`, html, text });
+}
+
+// --- Email: you still have unread messages (either side) --------------------
+// Sent by the daily sweep when someone has left messages unread for over a day.
+// Once per unread batch, never daily: if they still haven't looked after this,
+// another email would just be noise they learn to filter.
+//
+// Transactional like the new-message email above - a real person is waiting on
+// this thread - so no unsubscribe and the nudge opt-out does not govern it.
+export async function sendUnreadReminderEmail({ to, toName, fromName, unread, waitingDays, body, portal, country }) {
+  const hi = toName ? `Hi ${escapeHtml(String(toName).split(' ')[0])},` : 'Hi,';
+  const who = escapeHtml(fromName || 'Someone');
+  const n = Math.max(1, Number(unread) || 1);
+  const what = n === 1 ? 'a message' : `${n} messages`;
+  const since = waitingDays >= 2 ? `${waitingDays} days` : 'over a day';
+  const trimmed = String(body || '').trim();
+  const preview = trimmed.length > 400 ? `${trimmed.slice(0, 400)}…` : trimmed;
+  const link = `${APP_URL}${portal || '/customer'}`;
+  const html = shell(`
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">${hi}</p>
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px"><strong>${who}</strong> sent you ${what} on Match Maid ${since} ago, and ${n === 1 ? "it hasn't" : "they haven't"} been read yet.</p>
+    ${preview ? `<blockquote style="margin:0 0 20px;padding:12px 16px;background:#f4f1ea;border-left:3px solid #14b8a6;border-radius:0 8px 8px 0;font-size:14px;line-height:1.6;color:#333">${escapeHtml(preview)}</blockquote>` : ''}
+    <p style="margin:0 0 8px"><a href="${link}" style="display:inline-block;background:#14b8a6;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:10px">Read and reply</a></p>
+    <p style="font-size:13px;line-height:1.6;color:#8a8a8a;margin:16px 0 0">This is the only reminder we'll send about these messages.</p>`, null, country);
+  const text = `${toName ? String(toName).split(' ')[0] + ',\n\n' : ''}${fromName || 'Someone'} sent you ${what} on Match Maid ${since} ago, and ${n === 1 ? "it hasn't" : "they haven't"} been read yet.`
+    + `${preview ? `\n\n"${preview}"` : ''}\n\nRead and reply: ${link}\n\nThis is the only reminder we'll send about these messages.`;
+  return sendEmail({ to, subject: `You have ${n === 1 ? 'an unread message' : `${n} unread messages`} from ${fromName || 'a Match Maid user'}`, html, text });
 }
 
 // --- Email: finish what you started (nudges) --------------------------------

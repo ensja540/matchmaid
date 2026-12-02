@@ -26,7 +26,6 @@ const hoursSel = document.getElementById('hours');
 const rateEl = document.getElementById('rate');
 const rateOut = document.getElementById('rateOut');
 const extrasBox = document.getElementById('extras');
-const verifBox = document.getElementById('verif');
 const productsBox = document.getElementById('products');
 const cal = document.getElementById('cal');
 const results = document.getElementById('results');
@@ -35,7 +34,20 @@ const meta = document.getElementById('meta');
 const slots = []; // chosen availability {day, slot}
 let lastResults = [];
 let lastPrefs = null;
-let sortBy = 'relevance';
+// "Recommended" is the server's order (quality + fit, with near-equal cleaners
+// taking turns at the top) and is always the default. Price order is only ever
+// something the visitor picks.
+let sortBy = 'recommended';
+// Per-visit token the server mixes into its rotation seed: this visitor sees a
+// stable order while they browse, the next visitor sees near-equal cleaners in
+// a different order. Not an identifier - random, and gone when the tab closes.
+const RANK_SEED = (() => {
+  try {
+    let s = sessionStorage.getItem('mm_rank_seed');
+    if (!s) { s = Math.random().toString(36).slice(2, 12); sessionStorage.setItem('mm_rank_seed', s); }
+    return s;
+  } catch { return Math.random().toString(36).slice(2, 12); }
+})();
 document.getElementById('sf-year').textContent = new Date().getFullYear();
 document.getElementById('sortBy')?.addEventListener('change', (e) => {
   sortBy = e.target.value;
@@ -135,7 +147,6 @@ const wantCleaner = (linkParams.get('cleaner') || '').trim();
 if (wantCleaner) openCleanerModal(wantCleaner);
 
 extrasBox.querySelectorAll('.chip.select').forEach((c) => c.addEventListener('click', () => c.classList.toggle('on')));
-verifBox.querySelectorAll('.chip.select').forEach((c) => c.addEventListener('click', () => c.classList.toggle('on')));
 productsBox?.querySelectorAll('.chip.select').forEach((c) => c.addEventListener('click', () => c.classList.toggle('on')));
 
 rateEl.addEventListener('input', () => { rateOut.textContent = `$${rateEl.value}/hr`; renderHist(); });
@@ -217,7 +228,6 @@ function currentPrefs() {
     suburbs: parsed.suburbs,
     baseService: serviceSel.value,
     services: [...new Set([serviceSel.value, ...extras])],
-    verif: [...verifBox.querySelectorAll('.chip.select.on')].map((c) => c.dataset.badge),
     products: !!productsBox?.querySelector('.chip.select.on'),
     hours: Number(hoursSel.value),
     // One rate in, a fair window out - same +/- $10 band the wizard uses.
@@ -252,11 +262,11 @@ async function runSearch() {
         services: p.services,
         budgetMin: p.budgetMin,
         budgetMax: p.budgetMax,
-        verif: p.verif,
         products: p.products,
         baseService: p.baseService,
         durationHours: p.hours,
         slots: p.slots,
+        seed: RANK_SEED,
       }),
     });
     data = await res.json();
@@ -284,7 +294,7 @@ function paintResults() {
   }
   if (sortBy === 'price-asc') scored.sort((a, b) => rateKey(a) - rateKey(b));
   else if (sortBy === 'price-desc') scored.sort((a, b) => rateKey(b) - rateKey(a));
-  const lead = sortBy === 'price-asc' ? 'lowest price first' : sortBy === 'price-desc' ? 'highest price first' : 'best match first';
+  const lead = sortBy === 'price-asc' ? 'lowest price first' : sortBy === 'price-desc' ? 'highest price first' : 'recommended first';
   meta.textContent = `${scored.length} relevant cleaner${scored.length > 1 ? 's' : ''} in ${p.locLabel}, ${lead}.`;
 
   const cards = scored.map((r) => resultCard(r, p));
@@ -306,9 +316,46 @@ function paintResults() {
   );
 }
 
+// "Usually replies within an hour" - from the cleaner's median reply time on
+// recent enquiries. Nothing until there is enough history to say it honestly.
+function replyLabel(h) {
+  if (h == null) return '';
+  if (h <= 1) return 'Usually replies within an hour';
+  if (h <= 4) return 'Usually replies within a few hours';
+  if (h <= 24) return 'Usually replies within a day';
+  return `Usually replies within ${Math.ceil(h / 24)} days`;
+}
+// The line that leads the card: rating, review count, reply speed. A cleaner
+// with no reviews yet says so plainly rather than showing an empty row of stars
+// (the "New" pin beside the name covers cleaners still in their boost window).
+function trustLine(r) {
+  const bits = [];
+  const stars = Rating.badge(r.rating, r.reviews);
+  if (stars) bits.push(stars);
+  else bits.push('<span class="trust-muted">No reviews yet</span>');
+  const reply = replyLabel(r.responseHours);
+  if (reply) bits.push(`<span class="trust-reply">${reply}</span>`);
+  // Share of recent enquiries they answered (server sends it once there are 3+,
+  // so one ignored message can't brand someone). Shown whatever the number:
+  // a low rate is exactly what a customer choosing who to message should know.
+  if (r.responseRate != null) {
+    const good = r.responseRate >= 80;
+    bits.push(`<span class="trust-rate ${good ? 'good' : ''}" title="Share of enquiries in the last 90 days this cleaner replied to">${r.responseRate}% response rate</span>`);
+  }
+  if (r.busy) bits.push('<span class="trust-busy">Busy right now - replies may be slower</span>');
+  return `<p class="trust">${bits.join('<span class="trust-sep" aria-hidden="true">·</span>')}</p>`;
+}
+
 function resultCard(r, p) {
   const tierLabel = r.tier === 'great' ? 'Strong match' : r.tier === 'good' ? 'Good match' : 'Also available';
-  const badges = [r.badges.id && 'ID', r.badges.police && 'Criminal check', r.badges.insurance && 'Insured', r.bringsProducts && 'Brings products'].filter(Boolean);
+  // Verified badges lead with a tick; "Brings products" is a fact, not a check.
+  // Australia has a police check, not a criminal check - and browse.js is
+  // served to both sides, so the build-time substitution can't reach this.
+  const policeLabel = MM_COUNTRY === 'AU' ? 'Police checked' : 'Criminal checked';
+  const badges = [
+    r.badges.id && '✓ ID verified', r.badges.police && `✓ ${policeLabel}`, r.badges.insurance && '✓ Insured',
+    r.bringsProducts && 'Brings products',
+  ].filter(Boolean);
   const offeredChips = (r.offered || []).map((s) => `<span class="chip on">${SVC_NAME[s] || s}</span>`).join('');
   const missingChips = (r.missing || []).map((s) => `<span class="chip off">no ${SVC_NAME[s] || s}</span>`).join('');
   const slotChips = (r.matched || [])
@@ -320,12 +367,13 @@ function resultCard(r, p) {
   const first = contactName(r.name, r.isBusiness);
   return `<article class="result ${r.featured ? 'featured' : ''}">
     <div class="result-head">
-      <div><h3><button class="linklike" type="button" data-cleaner="${r.id}">${r.name}</button>${Rating.badge(r.rating, r.reviews)} ${r.featured ? '<span class="pin">Promoted</span>' : ''}</h3>
-        <p class="result-meta">${rateStr}${fairStr}${costStr}</p></div>
+      <div><h3><button class="linklike" type="button" data-cleaner="${r.id}">${r.name}</button> ${r.isNew ? '<span class="pin pin-new">New</span>' : ''}${r.featured ? '<span class="pin">Promoted</span>' : ''}</h3>
+        ${trustLine(r)}</div>
       <span class="tier tier-${r.tier}">${tierLabel}</span>
     </div>
-    ${r.bondGuaranteed ? '<p class="bond-badge">✓ Bond-back guaranteed on end-of-tenancy cleans</p>' : ''}
     ${badges.length ? `<p class="verif">${badges.map((b) => `<span class="chip">${b}</span>`).join('')}</p>` : ''}
+    ${r.bondGuaranteed ? '<p class="bond-badge">✓ Bond-back guaranteed on end-of-tenancy cleans</p>' : ''}
+    <p class="result-meta result-price">${rateStr}${fairStr}${costStr}</p>
     ${offeredChips || missingChips ? `<div class="chips">${offeredChips}${missingChips}</div>` : ''}
     ${(r.matched || []).length ? `<div class="chips">${slotChips}</div>` : ''}
     <div class="result-actions">

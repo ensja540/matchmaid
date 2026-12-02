@@ -26,8 +26,14 @@ const uid = sessionUser?.id && sessionUser.id !== 'demo' ? sessionUser.id : null
 const displayName = sessionUser?.fullName || 'there';
 const firstName = (displayName.split(' ')[0] || '').replace(/^./, (c) => c.toUpperCase());
 document.getElementById('who').textContent = `Hi, ${firstName}`;
-document.getElementById('logout').addEventListener('click', (e) => {
+if (window.MMPush) MMPush.configure({ role: 'client' });
+document.getElementById('logout').addEventListener('click', async (e) => {
   e.preventDefault();
+  // This device stops getting this customer's lock-screen alerts. Bounded, so
+  // a slow network can never trap someone on the page they asked to leave.
+  if (window.MMPush && uid) {
+    await Promise.race([MMPush.forget(uid), new Promise((r) => setTimeout(r, 1500))]);
+  }
   Session.clear();
   location.href = '/';
 });
@@ -49,7 +55,7 @@ let cwizStep = 0, cwizEl = null, cwizAutoTried = false;
 // ---- Working state (all loaded from the API) ----
 // products: null = follow the saved profile preference; true/false = the
 // customer overrode it on the find form this session.
-const find = { loc: 'town:Christchurch', locLabel: 'Christchurch (all)', service: 'regular', extras: [], desiredRate: 35, slots: [], products: null, ran: false, results: [], sort: 'relevance' };
+const find = { loc: 'town:Christchurch', locLabel: 'Christchurch (all)', service: 'regular', extras: [], desiredRate: 35, slots: [], products: null, ran: false, results: [], sort: 'recommended' };
 const needsProducts = () => (find.products == null ? !!cprof.needsProducts : find.products);
 function locationOptions(sel) {
   return Object.entries(DEMO.towns)
@@ -371,6 +377,7 @@ const PANELS = {
     return `
       <h1>Welcome, ${escapeHtml(firstName)}.</h1>
       ${pendingReviewsHTML()}
+      ${uid && window.MMPush ? MMPush.toggleHTML() : ''}
       <div class="cta-card">
         <div>
           <h2>Find a cleaner</h2>
@@ -499,6 +506,11 @@ const PANELS = {
 
 const WIRE = {
   overview() {
+    if (uid && window.MMPush) {
+      MMPush.bindToggle(uid);
+      // Alerts on by default, as near as a browser allows: ask on first visit.
+      MMPush.maybeAsk(uid, { wait: 1500 });
+    }
     panel.querySelector('[data-goto]')?.addEventListener('click', () => goTo('find'));
     panel.querySelectorAll('[data-review-convo]').forEach((b) =>
       b.addEventListener('click', () => openConvo(b.dataset.reviewConvo, true))
@@ -643,6 +655,13 @@ async function openConvo(id, jump) {
   }
   if (jump) goTo('messages');
   else render();
+  askForAlerts();
+}
+// Opening a thread or sending an enquiry is when "tell me when they reply"
+// makes sense, so that is when the explainer may show (once, ever - push.js
+// keeps count). Never on page load.
+function askForAlerts() {
+  if (uid && window.MMPush) MMPush.maybeAsk(uid);
 }
 
 function loadReview(id) {
@@ -660,10 +679,10 @@ function renderResults(scored) {
 
   if (find.sort === 'price-asc') scored.sort((a, b) => rateKey(a) - rateKey(b));
   else if (find.sort === 'price-desc') scored.sort((a, b) => rateKey(b) - rateKey(a));
-  // 'relevance' keeps the server's best-match-first order (price already factors in).
+  // 'recommended' keeps the server's order (quality + fit, rotated among near-equals).
 
   const lead =
-    find.sort === 'price-asc' ? 'lowest price first' : find.sort === 'price-desc' ? 'highest price first' : 'best match first';
+    find.sort === 'price-asc' ? 'lowest price first' : find.sort === 'price-desc' ? 'highest price first' : 'recommended first';
   return (
     `<p class="results-summary">Showing ${scored.length} relevant cleaner${scored.length > 1 ? 's' : ''} in ${find.locLabel}, ${lead}.</p>` +
     scored.map(resultCard).join('')
@@ -846,7 +865,8 @@ function openEnquiryFormDisabled(cleanerId, cleanerName) {
       enquiryModal.hidden = true;
       await refreshConvos();
       await loadMsgs(activeConvo);
-          goTo('messages');
+      goTo('messages');
+      askForAlerts();
     } catch {
       if (btn) { btn.disabled = false; btn.textContent = 'Send enquiry'; }
     }
@@ -1380,6 +1400,19 @@ async function saveCwiz() {
     cwizSetMsg('Could not save. Please try again.', 'err');
   }
 }
+
+// A push alert opens one conversation directly: /customer?c=<conversation id>.
+// Set before initMessages' fetch resolves, so it wins over "open the newest
+// thread". The query is stripped so a reload does not keep forcing that thread.
+const deepConvo = new URLSearchParams(location.search).get('c');
+if (uid && deepConvo && /^[0-9a-f-]{36}$/i.test(deepConvo)) {
+  activeConvo = deepConvo;
+  current = 'messages';
+  try { history.replaceState(null, '', location.pathname); } catch {}
+}
+
+// Already said yes on this device? Keep the server's copy of it fresh.
+if (uid && window.MMPush) MMPush.sync(uid);
 
 // First paint (data streams in from the API and re-renders as it arrives).
 // goTo, not render, so a #tab deep link also highlights the right tab.
