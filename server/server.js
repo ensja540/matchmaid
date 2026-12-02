@@ -29,6 +29,7 @@ import {
   RANKING, scoreCleaner, rankWithRotation, rotationSeed, median, haversineKm,
 } from './ranking.mjs';
 import { logSearch, sendRateInsights } from './rate-insights.mjs';
+import { sendLowResponseNotices } from './response-notices.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const publicDir = join(here, '..'); // project root holds index.html etc.
@@ -4546,6 +4547,24 @@ app.post('/api/tasks/rate-insights', async (req, res) => {
   }
 });
 
+// Low response rate notices (server/response-notices.mjs): a cleaner whose
+// response rate on search cards is under 50% is told, at most every 14 days.
+// Dry run unless ?send=1. Runs daily from enquiry-chasers.yml.
+app.post('/api/tasks/response-rate-notices', async (req, res) => {
+  if (!process.env.CRON_SECRET)
+    return res.status(503).json({ error: 'CRON_SECRET is not set on this server.' });
+  if (!cronAuthorised(req)) return res.status(403).json({ error: 'Forbidden.' });
+  try {
+    const send = String(req.query.send ?? req.body?.send ?? '') === '1';
+    const report = await sendLowResponseNotices({ send, rankingSignals, notAdminSql: notAdminListing('cp') });
+    console.log(`response-rate notices: ${report.due} due, ${report.sent} sent${report.dryRun ? ' (dry run)' : ''}`);
+    res.json(report);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Could not run response-rate notices.' });
+  }
+});
+
 app.post('/api/tasks/underpriced-notices', async (req, res) => {
   if (!process.env.CRON_SECRET)
     return res.status(503).json({ error: 'CRON_SECRET is not set on this server.' });
@@ -5264,6 +5283,9 @@ async function reviewBreakdown(cleanerId) {
 async function rankingSignals(ids) {
   const out = new Map();
   if (!ids.length) return out;
+  // Also called from cron tasks, which may run before any sign-in or search
+  // has created the column this reads.
+  await ensureActivityColumn();
   const R = RANKING.responsiveness;
   const { rows } = await query(
     `with e as (

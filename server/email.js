@@ -300,6 +300,35 @@ Price is only one part of what customers weigh up - reviews, quick replies and a
   return sendEmail({ to, subject: `What cleaners in ${areaLabel} are charging`, html, text });
 }
 
+// Sent when the response rate customers see on a cleaner's listing drops under
+// the threshold (see response-notices.mjs). It is their public number, so this
+// is a service notice, not marketing. Practical, not scolding: what the number
+// is, why it matters, and the cheapest way to fix it - a decline counts.
+export async function sendLowResponseRateEmail({ to, name, rate, replied, enquiries, days, waiting, country }) {
+  const hi = name ? `Hi ${escapeHtml(String(name).split(' ')[0])},` : 'Hi,';
+  const waitingLine = waiting > 0
+    ? `You have <strong>${waiting} enquir${waiting === 1 ? 'y' : 'ies'} waiting</strong> for a reply right now.`
+    : '';
+  const html = shell(`
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">${hi}</p>
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">Your response rate on Match Maid has dropped to <strong>${rate}%</strong> &mdash; you replied to ${replied} of the ${enquiries} enquiries you received in the last ${days} days.</p>
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">Customers see this rate on your listing, and it affects where you appear in search. Please check your messages more often.</p>
+    ${waitingLine ? `<p style="font-size:15px;line-height:1.6;margin:0 0 16px">${waitingLine}</p>` : ''}
+    <p style="font-size:15px;line-height:1.6;margin:0 0 20px">Any reply counts, including declining. If you're booked up, a quick "sorry, I'm full" keeps your rate up, and the customer can move on to someone else.</p>
+    <p style="margin:0 0 8px"><a href="${APP_URL}/maid" style="display:inline-block;background:#14b8a6;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:10px">Check my messages</a></p>
+    <p style="font-size:13px;line-height:1.6;color:#8a8a8a;margin:16px 0 0">Away for a while? Pause your listing from your dashboard, and no new enquiries will come in until you're back.</p>`, null, country);
+  const text = `${name ? String(name).split(' ')[0] + ',\n\n' : ''}Your response rate on Match Maid has dropped to ${rate}% - you replied to ${replied} of the ${enquiries} enquiries you received in the last ${days} days.
+
+Customers see this rate on your listing, and it affects where you appear in search. Please check your messages more often.
+${waiting > 0 ? `\nYou have ${waiting} enquir${waiting === 1 ? 'y' : 'ies'} waiting for a reply right now.\n` : ''}
+Any reply counts, including declining. If you're booked up, a quick "sorry, I'm full" keeps your rate up, and the customer can move on to someone else.
+
+Check your messages: ${APP_URL}/maid
+
+Away for a while? Pause your listing from your dashboard, and no new enquiries will come in until you're back.`;
+  return sendEmail({ to, subject: `Your Match Maid response rate is ${rate}%`, html, text });
+}
+
 export async function sendVerificationPendingEmail({ to, cleanerName, cleanerEmail, type, hasSelfie }) {
   const what = VERIF_LABEL[type] || 'document';
   const html = shell(`

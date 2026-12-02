@@ -55,3 +55,17 @@ jobs:
           curl -sS --fail-with-body --max-time 120 \
             -X POST "https://matchmaid.onrender.com/api/tasks/enquiry-chasers?send=$SEND" \
             -H "x-cron-secret: $CRON_SECRET"
+
+      # Cleaners whose response rate on search cards has fallen under 50%.
+      # At most one notice per cleaner every 14 days (server-enforced), so a
+      # daily run only reaches people newly under, or still under a fortnight on.
+      - name: Tell cleaners with a low response rate
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          SEND: ${{ github.event_name == 'schedule' && '1' || (inputs.send && '1' || '0') }}
+        run: |
+          QS=""
+          [ "$SEND" = "1" ] && QS="?send=1"
+          curl -sS --fail-with-body --max-time 120 \
+            -X POST "https://matchmaid.onrender.com/api/tasks/response-rate-notices$QS" \
+            -H "x-cron-secret: $CRON_SECRET"
