@@ -112,6 +112,13 @@ NZ_ONLY = [
         # The towns around Christchurch (October 2026).
         'rolleston', 'rangiora', 'kaiapoi', 'lincoln',
     ]
+] + [
+    # The cities Match Maid is opening in (December 2026): a household page
+    # and a cleaner-recruit page each, from tools/nz_opening_pages.py.
+    ('/%s/%s' % (d, s), 'monthly', '0.7')
+    for s in ['wellington', 'hamilton', 'tauranga', 'dunedin', 'queenstown', 'nelson',
+              'invercargill', 'blenheim', 'palmerston-north', 'napier-hastings']
+    for d in ('cleaners', 'cleaning-jobs')
 ]
 
 # Australia only: the six metros and their hub.
