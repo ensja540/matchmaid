@@ -3,6 +3,13 @@
 // asynchronously so it never blocks rendering; the small setup below runs
 // synchronously so window.gtag / window.mmTrack exist before other scripts.
 (function () {
+  // Not analytics: this is the one script in every page's <head>, so it is
+  // where a dismissed announcement bar gets hidden before it is drawn (no
+  // flash on load). social.js owns the bar and the x; see mountNotice there.
+  try {
+    if (localStorage.getItem('mm-notice-off')) document.documentElement.classList.add('nb-off');
+  } catch (e) {}
+
   var ID = 'G-33GLL7FCY6';
 
   var s = document.createElement('script');

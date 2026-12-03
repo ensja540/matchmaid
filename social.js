@@ -70,3 +70,141 @@
   if (document.readyState !== 'loading') mount();
   else document.addEventListener('DOMContentLoaded', mount);
 })();
+
+// The phone header: logo on the left, a menu button on the right, and
+// everything else (greeting, links, log in/out, the social icons above) in a
+// panel the button opens. Lives here because this file already runs on every
+// page with a header.
+//
+// The links are not moved or copied. On a phone the CSS hides the existing
+// right-hand container and, when open, shows it as the dropdown panel. So
+// session.js and the portals can keep appending to it (Log out, the portal
+// button, the greeting) and the menu picks them up for free. Desktop never
+// sees the button: styles.css hides it above 768px.
+(function () {
+  function mountMenu() {
+    var head = document.querySelector('.app-bar, .pitch-top');
+    if (!head || head.querySelector('.nav-toggle')) return;
+    var panel = head.querySelector('.app-bar-right, .pitch-top-right');
+    if (!panel) return;
+    if (!panel.id) panel.id = 'siteMenu';
+
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nav-toggle';
+    btn.setAttribute('aria-controls', panel.id);
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('aria-label', 'Menu');
+    btn.innerHTML =
+      '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">' +
+      '<path class="nt-open" d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>' +
+      '<path class="nt-close" d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>' +
+      '</svg>';
+    head.appendChild(btn);
+    // The CSS hides the links only once this class is here, so if this
+    // script never runs a phone still gets the (wrapped) links.
+    head.classList.add('has-menu');
+
+    function set(open) {
+      head.classList.toggle('nav-open', open);
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      btn.setAttribute('aria-label', open ? 'Close menu' : 'Menu');
+    }
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      set(!head.classList.contains('nav-open'));
+    });
+    // Tapping any link or button in the panel closes it (the portals' Log out
+    // and the referral pill are buttons/links handled elsewhere - they still
+    // fire, the menu just gets out of the way).
+    panel.addEventListener('click', function (e) {
+      if (e.target.closest('a, button')) set(false);
+    });
+    document.addEventListener('click', function (e) {
+      if (head.classList.contains('nav-open') && !head.contains(e.target)) set(false);
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && head.classList.contains('nav-open')) { set(false); btn.focus(); }
+    });
+    // Rotating to landscape / widening past the breakpoint: don't leave a
+    // stale open state behind for when it narrows again.
+    if (window.matchMedia) {
+      var mq = window.matchMedia('(max-width: 768px)');
+      var off = function () { if (!mq.matches) set(false); };
+      if (mq.addEventListener) mq.addEventListener('change', off);
+      else if (mq.addListener) mq.addListener(off);
+    }
+  }
+
+  // The announcement bar: a short sentence-case version on phones, and an x
+  // that hides it for good. The key carries the text, so a NEW announcement
+  // shows again even to someone who dismissed the last one. analytics.js (in
+  // the head, before the bar is drawn) hides it for anyone who has dismissed
+  // any announcement, so a dismissed bar never flashes; this then un-hides it
+  // if the text has changed since.
+  function mountNotice() {
+    var bar = document.querySelector('.notice-bar');
+    if (!bar || bar.querySelector('.nb-close')) return;
+    var long = bar.textContent.replace(/\s+/g, ' ').trim();
+    var seen = null;
+    try { seen = localStorage.getItem('mm-notice-off'); } catch (e) {}
+    // Both ways: an ad blocker can stop analytics.js, and then this is the
+    // only thing that hides a dismissed bar.
+    document.documentElement.classList.toggle('nb-off', !!seen && seen === noticeKey(long));
+    var au = /Sydney|Melbourne|Australia/.test(long);
+    var short = au
+      ? 'Now opening across Australia. Free for households, and never a commission on a job.'
+      : 'Now open across New Zealand. Browse local cleaners, free for households and cleaners while we grow.';
+    bar.textContent = '';
+    var l = document.createElement('span');
+    l.className = 'nb-long';
+    l.textContent = long;
+    var s = document.createElement('span');
+    s.className = 'nb-short';
+    s.textContent = short;
+    var x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'nb-close';
+    x.setAttribute('aria-label', 'Dismiss announcement');
+    x.innerHTML = '<span aria-hidden="true">×</span>';
+    x.addEventListener('click', function () {
+      try { localStorage.setItem('mm-notice-off', noticeKey(long)); } catch (e) {}
+      document.documentElement.classList.add('nb-off');
+    });
+    bar.appendChild(l);
+    bar.appendChild(s);
+    bar.appendChild(x);
+  }
+  // A cheap, stable fingerprint of the text (must match analytics.js).
+  function noticeKey(t) {
+    var h = 0;
+    for (var i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0;
+    return String(h);
+  }
+
+  // Portal tabs scroll sideways on a phone. Whichever way a tab becomes active
+  // (a tap, a deep link, a "view messages" button elsewhere on the page), slide
+  // the row so it is in view. Watches the class rather than hooking each of
+  // the places that switch tabs. Only the row scrolls, never the page.
+  function mountTabs() {
+    var row = document.querySelector('.portal-tabs');
+    if (!row || !window.MutationObserver) return;
+    function reveal() {
+      if (row.scrollWidth <= row.clientWidth) return;
+      var t = row.querySelector('.portal-tab.active');
+      if (!t) return;
+      var left = t.offsetLeft - row.offsetLeft, pad = 16;
+      if (left < row.scrollLeft + pad || left + t.offsetWidth > row.scrollLeft + row.clientWidth - pad) {
+        var to = Math.max(0, left - (row.clientWidth - t.offsetWidth) / 2);
+        if (row.scrollTo) row.scrollTo({ left: to, behavior: 'smooth' });
+        else row.scrollLeft = to;
+      }
+    }
+    new MutationObserver(reveal).observe(row, { attributes: true, attributeFilter: ['class'], subtree: true });
+    reveal();
+  }
+
+  function mountAll() { mountMenu(); mountNotice(); mountTabs(); }
+  if (document.readyState !== 'loading') mountAll();
+  else document.addEventListener('DOMContentLoaded', mountAll);
+})();

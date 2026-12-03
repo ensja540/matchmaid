@@ -205,6 +205,7 @@ def chrome_bottom(cta_heading):
         'for services directly to the cleaner upon job completion.</p>' + NL +
         '      </div>' + NL +
         '    </footer>' + NL +
+        '    <script src="/social.js?v=1"></script>' + NL +
         '    <script src="/reveal.js?v=6"></script>' + NL +
         '    <script src="/geo-banner.js?v=1"></script>' + NL +
         '  </body>' + NL +
