@@ -1220,6 +1220,15 @@ a { color: inherit; text-decoration: none; }
 .trust-muted { color: var(--muted); font-style: italic; }
 .trust-reply { color: var(--green); font-weight: 600; }
 .trust-busy { color: #a3402f; }
+/* "Haven't heard back?" on a stalled conversation (customer portal). Sits
+   between the thread and the booking bar - in reach, but not shouting. */
+.rescue { margin: 0.8rem 0; padding: 0.9rem 1rem; border: 1px solid var(--copper); border-radius: var(--radius); background: var(--paper); }
+.rescue-head { margin: 0 0 0.4rem; font-size: 0.92rem; }
+.rescue-sub { margin: 0.4rem 0 0.3rem; font-size: 0.82rem; }
+.rescue-list { list-style: none; margin: 0 0 0.6rem; padding: 0; }
+.rescue-item { display: flex; justify-content: space-between; align-items: center; gap: 0.8rem; padding: 0.55rem 0; border-top: 1px solid var(--line); }
+.rescue-item > div { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
+.rescue-item .muted { font-size: 0.8rem; }
 .trust-rate { color: var(--muted); }
 .trust-rate.good { color: var(--green); font-weight: 600; }
 .pin-new { color: var(--green); background: rgba(18, 59, 74, 0.1); margin-right: 0.3rem; }
@@ -2258,6 +2267,16 @@ a { color: inherit; text-decoration: none; }
 }
 .cov-zero { color: #a3402f; font-weight: 700; }
 .cov-tip { font-size: 0.8rem; }
+/* Clicked dot -> the cleaners who cover it, listed under the map. */
+.cov-map .leaflet-interactive { cursor: pointer; }
+.cov-detail { margin-top: 1rem; }
+.cov-detail-title { margin: 0 0 0.6rem; font-size: 1rem; }
+.cov-detail-count { font-size: 0.78rem; font-weight: 600; color: var(--muted); margin-left: 0.4rem; }
+.cov-cleaners { list-style: none; margin: 0; padding: 0; }
+.cov-cleaner { padding: 0.65rem 0; border-top: 1px solid var(--line); }
+.cov-cleaner-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; }
+.cov-cleaner-head a { font-weight: 600; color: var(--ink); }
+.cov-cleaner-facts { margin: 0.25rem 0 0; font-size: 0.82rem; color: var(--muted); }
 .cov-tip-town { color: var(--muted); }
 @media (max-width: 620px) { .cov-map { height: 22rem; } }
 

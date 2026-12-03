@@ -185,20 +185,95 @@ export const CHASER_STEPS = CHASER.length;
 //
 // Fair to the cleaner - busy or full, not ignoring them - because they may yet
 // reply, and the customer may yet want them.
-export async function sendTryAnotherCleanerEmail({ to, name, cleanerName, waitingDays, browseUrl, unsubUrl, country }) {
+//
+// alternatives: up to three other cleaners who cover the same suburb, each
+// { name, rate, rating, reviews, replyLabel, url } - named rather than a bare
+// "browse" link, because a list of real people is what gets the next message
+// sent. Falls back to the browse link alone when there are none to name.
+// declined: the cleaner said no, rather than saying nothing.
+export async function sendTryAnotherCleanerEmail({ to, name, cleanerName, waitingHours, alternatives = [], declined = false, suburb, browseUrl, unsubUrl, country }) {
   const hi = name ? `Hi ${escapeHtml(String(name).split(' ')[0])},` : 'Hi,';
   const who = escapeHtml(cleanerName || 'the cleaner you messaged');
-  const when = waitingDays >= 1 ? `${waitingDays} day${waitingDays === 1 ? '' : 's'} ago` : 'recently';
+  const cur = country === 'AU' ? 'A$' : '$';
+  const h = Math.max(1, Math.round(Number(waitingHours) || 0));
+  const when = h >= 48 ? `${Math.floor(h / 24)} days ago` : `${h} hour${h === 1 ? '' : 's'} ago`;
+  const where = suburb ? ` who cover ${escapeHtml(suburb)}` : ' near you';
+  const lead = declined
+    ? `<strong>${who}</strong> can't take your clean this time.`
+    : `You messaged <strong>${who}</strong> on Match Maid ${when} and haven't heard back yet.`;
+  const leadText = declined
+    ? `${cleanerName || 'The cleaner you messaged'} can't take your clean this time.`
+    : `You messaged ${cleanerName || 'the cleaner you messaged'} on Match Maid ${when} and haven't heard back yet.`;
+  const facts = (a) => [
+    a.rate != null ? `${cur}${a.rate}/hr` : null,
+    a.reviews ? `${Number(a.rating).toFixed(1)}★ (${a.reviews})` : 'New',
+    a.replyLabel || null,
+  ].filter(Boolean).join(' · ');
+  const list = alternatives.length
+    ? `<p style="font-size:15px;line-height:1.6;margin:0 0 10px">Here ${alternatives.length === 1 ? 'is another cleaner' : `are ${alternatives.length} others`}${where}:</p>
+       <table role="presentation" style="width:100%;border-collapse:collapse;margin:0 0 20px">${alternatives.map((a) => `
+         <tr><td style="padding:10px 0;border-top:1px solid #e8e3d8">
+           <a href="${a.url}" style="font-weight:600;font-size:15px;color:#123b4a;text-decoration:none">${escapeHtml(a.name)}</a>
+           <div style="font-size:13px;color:#6b6b6b;margin-top:2px">${escapeHtml(facts(a))}</div>
+         </td><td style="padding:10px 0;border-top:1px solid #e8e3d8;text-align:right">
+           <a href="${a.url}" style="font-size:14px;font-weight:600;color:#14b8a6;text-decoration:none">View &amp; message</a>
+         </td></tr>`).join('')}
+       </table>`
+    : '';
+  const listText = alternatives.length
+    ? `Here ${alternatives.length === 1 ? 'is another cleaner' : `are ${alternatives.length} others`}${suburb ? ` who cover ${suburb}` : ' near you'}:\n\n`
+      + alternatives.map((a) => `- ${a.name} (${facts(a)}): ${a.url}`).join('\n') + '\n\n'
+    : '';
   const html = shell(`
     <p style="font-size:15px;line-height:1.6;margin:0 0 16px">${hi}</p>
-    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">You messaged <strong>${who}</strong> on Match Maid ${when} and haven't heard back yet.</p>
-    <p style="font-size:15px;line-height:1.6;margin:0 0 20px">Cleaners get busy, and some are full for a while. You don't have to wait - message another cleaner near you in the meantime. If ${who} does reply, you'll still get it.</p>
-    <p style="margin:0 0 8px"><a href="${browseUrl}" style="display:inline-block;background:#14b8a6;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:10px">See other cleaners near you</a></p>`, unsubUrl, country);
-  const text = `${name ? String(name).split(' ')[0] + ',\n\n' : ''}`
-    + `You messaged ${cleanerName || 'the cleaner you messaged'} on Match Maid ${when} and haven't heard back yet.\n\n`
-    + `Cleaners get busy, and some are full for a while. You don't have to wait - message another cleaner near you in the meantime. If ${cleanerName || 'they'} does reply, you'll still get it.\n\n`
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">${lead}</p>
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">${declined
+      ? "You don't have to start again - message another cleaner instead."
+      : `Cleaners get busy, and some are full for a while. You don't have to wait. If ${who} does reply, you'll still get it.`}</p>
+    ${list}
+    <p style="margin:0 0 8px"><a href="${browseUrl}" style="display:inline-block;background:#14b8a6;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:10px">See ${alternatives.length ? 'everyone' : 'other cleaners'} near you</a></p>`, unsubUrl, country);
+  const text = `${name ? String(name).split(' ')[0] + ',\n\n' : ''}${leadText}\n\n`
+    + (declined
+      ? "You don't have to start again - message another cleaner instead.\n\n"
+      : `Cleaners get busy, and some are full for a while. You don't have to wait. If ${cleanerName || 'they'} does reply, you'll still get it.\n\n`)
+    + listText
     + `See other cleaners near you: ${browseUrl}${unsubUrl ? `\n\nUnsubscribe: ${unsubUrl}` : ''}`;
-  return sendEmail({ to, subject: `Haven't heard from ${cleanerName || 'your cleaner'}? Try another cleaner`, html, text });
+  const subject = declined
+    ? `${cleanerName || 'Your cleaner'} can't take it - here are others near you`
+    : `Haven't heard from ${cleanerName || 'your cleaner'}? Here are others near you`;
+  return sendEmail({ to, subject, html, text });
+}
+
+// --- Email: chatting but nothing booked (either side) ------------------------
+// A conversation where the cleaner has replied but no date is agreed, a day on.
+// The booking bar in the thread turns it into one tap; this points at it.
+//
+// toCleaner: which side this goes to. proposedLabel / proposedByThem: a date is
+// already on the table - then the ask is "confirm it" (or "they're deciding"),
+// not "propose one".
+export async function sendBookingNudgeEmail({ to, name, otherName, toCleaner, proposedLabel, proposedByThem, portal, unsubUrl, country }) {
+  const hi = name ? `Hi ${escapeHtml(String(name).split(' ')[0])},` : 'Hi,';
+  const other = otherName || (toCleaner ? 'your customer' : 'your cleaner');
+  let lead, cta, subject;
+  if (proposedLabel && proposedByThem) {
+    lead = `${escapeHtml(other)} suggested <strong>${escapeHtml(proposedLabel)}</strong> for the clean. Confirm it and it's booked.`;
+    cta = 'Confirm the date';
+    subject = `${other} suggested ${proposedLabel} - confirm?`;
+  } else if (toCleaner) {
+    lead = `You and ${escapeHtml(other)} have been talking, but no date is agreed yet. Propose a time in the conversation - they can confirm it in one tap.`;
+    cta = 'Propose a time';
+    subject = `Lock in a time with ${other}?`;
+  } else {
+    lead = `You and ${escapeHtml(other)} have been talking, but no date is agreed yet. Ready to lock in a time? Propose a date in the conversation and they can confirm it in one tap.`;
+    cta = 'Propose a date';
+    subject = 'Ready to lock in a time?';
+  }
+  const html = shell(`
+    <p style="font-size:15px;line-height:1.6;margin:0 0 16px">${hi}</p>
+    <p style="font-size:15px;line-height:1.6;margin:0 0 20px">${lead}</p>
+    <p style="margin:0 0 8px"><a href="${APP_URL}${portal}" style="display:inline-block;background:#14b8a6;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:10px">${cta}</a></p>`, unsubUrl, country);
+  const text = `${name ? String(name).split(' ')[0] + ',\n\n' : ''}${lead.replace(/<[^>]+>/g, '')}\n\n${cta}: ${APP_URL}${portal}${unsubUrl ? `\n\nUnsubscribe: ${unsubUrl}` : ''}`;
+  return sendEmail({ to, subject, html, text });
 }
 
 // --- Email: your document was approved / declined (to the cleaner) ---------

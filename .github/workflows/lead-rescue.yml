@@ -1,0 +1,45 @@
+name: Lead rescue and booking nudges
+
+# Hourly through the NZ day. Two time-sensitive sweeps (server.js,
+# POST /api/tasks/lead-rescue):
+#
+#  - Lead rescue: a customer who has waited RESCUE_AFTER_HOURS (4) with no reply,
+#    or whose cleaner declined, is shown three other cleaners who cover their
+#    suburb. Once per conversation.
+#  - Booking nudges: a day after the cleaner first replies with no date agreed,
+#    each side is nudged to propose or confirm one. Once per side per
+#    conversation.
+#
+# The server only sends between 8am and 8pm in the recipient's own time zone,
+# so this schedule is only about not wasting runs overnight.
+# 18:00-08:00 UTC = 7am-9pm NZDT / 6am-8pm NZST.
+on:
+  schedule:
+    - cron: '0 18-23,0-8 * * *'
+  workflow_dispatch:
+    inputs:
+      send:
+        description: Actually send (unticked = dry run, sends nothing)
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Lead rescue and booking nudges
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          # A scheduled run has no inputs, so SEND has to default explicitly.
+          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::CRON_SECRET repository secret is not set"
+            exit 1
+          fi
+          QS=""
+          if [ "$SEND" = "true" ]; then QS="?send=1"; else echo "Dry run - nothing will be sent."; fi
+          curl -sS --fail-with-body --max-time 120 \
+            -X POST "https://matchmaid.onrender.com/api/tasks/lead-rescue$QS" \
+            -H "x-cron-secret: $CRON_SECRET"

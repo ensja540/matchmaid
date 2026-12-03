@@ -242,9 +242,50 @@ function refreshConvos() {
     .catch(() => {});
 }
 function loadMsgs(id) {
-  return getJSON(`/api/messages?conversationId=${encodeURIComponent(id)}&userId=${encodeURIComponent(uid)}`)
-    .then((data) => { msgCache[id] = data.messages || []; bookingCache[id] = data.booking || null; })
-    .catch(() => { msgCache[id] = []; });
+  return Promise.all([
+    getJSON(`/api/messages?conversationId=${encodeURIComponent(id)}&userId=${encodeURIComponent(uid)}`)
+      .then((data) => { msgCache[id] = data.messages || []; bookingCache[id] = data.booking || null; })
+      .catch(() => { msgCache[id] = []; }),
+    loadRescue(id),
+  ]);
+}
+// "Haven't heard back?" - other cleaners who cover the same suburb, shown on a
+// conversation once the cleaner has been silent for a few hours or has said no.
+// The server decides when (same rule as the email); nothing shows otherwise.
+const rescueCache = {};
+function loadRescue(id) {
+  return getJSON(`/api/conversation-alternatives?conversationId=${encodeURIComponent(id)}&userId=${encodeURIComponent(uid)}`)
+    .then((data) => { rescueCache[id] = data && data.show ? data : null; })
+    .catch(() => { rescueCache[id] = null; });
+}
+function rescueHTML(c) {
+  const r = rescueCache[c.id];
+  if (!r) return '';
+  const who = escapeHtml(r.cleanerName || 'This cleaner');
+  const head = r.declined
+    ? `${who} can't take this one.`
+    : `Haven't heard back from ${who}?`;
+  const sub = r.declined
+    ? 'You don\'t have to start again - message someone else.'
+    : `Cleaners get busy. You don't have to wait - if ${who} replies, you'll still see it here.`;
+  const list = (r.alternatives || []).map((a) => {
+    const facts = [
+      a.rate != null ? `$${a.rate}/hr` : null,
+      a.reviews ? `${Number(a.rating).toFixed(1)}★ (${a.reviews})` : 'New',
+      a.replyLabel,
+    ].filter(Boolean).map(escapeHtml).join(' · ');
+    return `<li class="rescue-item">
+      <div><strong>${escapeHtml(a.name)}</strong><span class="muted">${facts}</span></div>
+      <a class="btn outline sm" href="/browse?cleaner=${encodeURIComponent(a.id)}">View &amp; message</a>
+    </li>`;
+  }).join('');
+  return `<div class="rescue">
+    <p class="rescue-head"><strong>${head}</strong> ${sub}</p>
+    ${list
+      ? `<p class="rescue-sub muted">${r.alternatives.length === 1 ? 'Another cleaner' : `${r.alternatives.length} others`} who cover ${escapeHtml(r.suburb || 'your suburb')}:</p><ul class="rescue-list">${list}</ul>`
+      : ''}
+    <a class="ulink" href="/browse">Search all cleaners</a>
+  </div>`;
 }
 // Where the date has got to on each conversation, and which thread (if any) has
 // its date picker open. The date is agreed in the chat, so it is tracked here.
@@ -951,6 +992,23 @@ function rateLabel(min, max) {
   const r = min ?? max;
   return r == null ? 'rate on enquiry' : `$${r}/hr`;
 }
+// Reply speed + response rate on the profile popup - the same signals and
+// wording as the search result cards.
+function replyStatsHTML(c) {
+  const h = c.responseHours;
+  const bits = [];
+  if (h != null) {
+    const label = h <= 1 ? 'Usually replies within an hour'
+      : h <= 4 ? 'Usually replies within a few hours'
+      : h <= 24 ? 'Usually replies within a day'
+      : `Usually replies within ${Math.ceil(h / 24)} days`;
+    bits.push(`<span class="trust-reply">${label}</span>`);
+  }
+  if (c.responseRate != null)
+    bits.push(`<span class="trust-rate ${c.responseRate >= 80 ? 'good' : ''}">${c.responseRate}% response rate</span>`);
+  return bits.length ? `<p class="trust">${bits.join('<span class="trust-sep" aria-hidden="true">·</span>')}</p>` : '';
+}
+
 function cleanerCardHTML(c) {
   const initial = escapeHtml((c.name || '?').slice(0, 1).toUpperCase());
   const first = escapeHtml((c.name || 'them').split(/['\s]/)[0]);
@@ -965,6 +1023,7 @@ function cleanerCardHTML(c) {
       <div class="cv-head-main">
         <h2>${escapeHtml(c.name)}${Rating.badge(c.rating, c.reviews)}</h2>
         <p class="muted" style="margin:0">${rateLabel(c.rateMin, c.rateMax)}${c.years ? ` · ${c.years} yrs exp` : ''}</p>
+        ${replyStatsHTML(c)}
       </div>
       ${starBtn(c.id, c.name)}
     </div>
@@ -1156,6 +1215,7 @@ function threadHTML(c, msgs) {
          </div>`
       : ''}
     <div class="bubbles" id="bubbles">${bubblesHTML(msgs, reviewCache[c.id])}</div>
+    ${rescueHTML(c)}
     ${bookingHTML(c)}
     <form class="composer" id="composer">
       <input name="body" placeholder="Write a message…" autocomplete="off" />

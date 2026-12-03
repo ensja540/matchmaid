@@ -1,4 +1,4 @@
-name: Chase unanswered enquiries (and point the customer elsewhere)
+name: Chase unanswered enquiries
 
 # Every morning, remind cleaners who have an enquiry they have not replied to.
 #
@@ -13,10 +13,9 @@ name: Chase unanswered enquiries (and point the customer elsewhere)
 # and a thread the cleaner has answered, declined or booked drops out entirely.
 # So a daily run only ever reaches someone whose reminder fell due that day.
 #
-# The same call also tells the CUSTOMER, once per thread, that they don't have
-# to keep waiting: two days after their last message with no reply, one email
-# pointing them at other cleaners near them (skipped if they've already
-# messaged someone else, and never for threads more than a fortnight old).
+# Telling the CUSTOMER they don't have to keep waiting (with three named
+# cleaners who cover their suburb) moved to lead-rescue.yml, which runs hourly:
+# it fires a few hours in, which a once-a-morning run can't do.
 #
 # And it reminds anyone, cleaner or customer, who has left messages unread for
 # over a day: one push alert plus email, once per unread batch, never daily.

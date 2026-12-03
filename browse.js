@@ -346,6 +346,17 @@ function trustLine(r) {
   return `<p class="trust">${bits.join('<span class="trust-sep" aria-hidden="true">·</span>')}</p>`;
 }
 
+// Reply speed + response rate on the profile popup: the same signals as the
+// result card, for someone who arrived from a link rather than a search.
+function profileReplyHTML(c) {
+  const bits = [];
+  const reply = replyLabel(c.responseHours);
+  if (reply) bits.push(`<span class="trust-reply">${reply}</span>`);
+  if (c.responseRate != null)
+    bits.push(`<span class="trust-rate ${c.responseRate >= 80 ? 'good' : ''}">${c.responseRate}% response rate</span>`);
+  return bits.length ? `<p class="trust">${bits.join('<span class="trust-sep" aria-hidden="true">·</span>')}</p>` : '';
+}
+
 function resultCard(r, p) {
   const tierLabel = r.tier === 'great' ? 'Strong match' : r.tier === 'good' ? 'Good match' : 'Also available';
   // Verified badges lead with a tick; "Brings products" is a fact, not a check.
@@ -487,6 +498,7 @@ function cleanerCardHTML(c) {
       <div>
         <h2>${escapeHtml(c.name)}${Rating.badge(c.rating, c.reviews)}</h2>
         <p class="muted" style="margin:0">${profileRateLabel(c)}${c.years ? ` · ${c.years} yrs exp` : ''}</p>
+        ${profileReplyHTML(c)}
       </div>
     </div>
     ${Badges.earned(c.badges, c.bringsProducts)}

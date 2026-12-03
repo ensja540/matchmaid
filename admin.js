@@ -795,7 +795,8 @@ function renderCoverage() {
           : `<div class="sg-kpi"><span class="sg-kpi-label">Best covered</span><span class="sg-kpi-value">${s.max}</span><span class="sg-kpi-sub">cleaners on one suburb</span></div>`}
       </div>
       ${city.national ? regionBarsHTML(city) : ''}
-      ${coverageTable ? covTableHTML(city) : `${covLegendHTML(s.max)}<div class="cov-map" id="covMap"></div>`}
+      ${coverageTable ? covTableHTML(city) : `${covLegendHTML(s.max)}<div class="cov-map" id="covMap"></div>
+        <div class="cov-detail" id="covDetail" aria-live="polite"><p class="muted">Click a dot to see the cleaners who cover that suburb.</p></div>`}
     </div>`;
 
   coverageBody.querySelectorAll('[data-city]').forEach((b) =>
@@ -869,11 +870,64 @@ function drawCoverageMap(city) {
           (sub.town && sub.town !== sub.name ? `<br /><span class="cov-tip-town">${esc(sub.town)}</span>` : ''),
         { direction: 'top', className: 'cov-tip' }
       )
+      .on('click', () => showSuburbCleaners(sub))
       .addTo(map);
   }
   if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.06));
   // The panel was hidden until a moment ago; re-measure once it has real size.
   setTimeout(() => { if (coverageMap === map) map.invalidateSize(); }, 60);
+}
+
+// The cleaners behind a clicked dot, listed under the map. A panel rather than
+// a map popup: a well-covered suburb has a dozen names, and a popup that tall
+// covers the very map you are reading it against.
+let covDetailFor = null;
+async function showSuburbCleaners(sub) {
+  const box = document.getElementById('covDetail');
+  if (!box) return;
+  covDetailFor = sub.id;
+  const where = `${esc(sub.name)}${sub.town && sub.town !== sub.name ? ` <span class="muted">· ${esc(sub.town)}</span>` : ''}`;
+  if (sub.cleaners === 0) {
+    box.innerHTML = `<h4 class="cov-detail-title">${where}</h4><p class="muted">No cleaner covers this suburb yet.</p>`;
+    return;
+  }
+  box.innerHTML = `<h4 class="cov-detail-title">${where}</h4><p class="muted">Loading ${sub.cleaners} cleaner${sub.cleaners === 1 ? '' : 's'}…</p>`;
+  try {
+    const res = await fetch(withAdminCountry(
+      `/api/admin/coverage-suburb?userId=${encodeURIComponent(sessionUser.id)}&suburbId=${encodeURIComponent(sub.id)}`));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (covDetailFor !== sub.id) return; // another dot was clicked meanwhile
+    const list = data.cleaners || [];
+    box.innerHTML = `<h4 class="cov-detail-title">${where} <span class="cov-detail-count">${list.length} cleaner${list.length === 1 ? '' : 's'}</span></h4>
+      ${list.length ? `<ul class="cov-cleaners">${list.map(covCleanerHTML).join('')}</ul>` : '<p class="muted">No active listing covers this suburb any more.</p>'}`;
+  } catch (err) {
+    if (covDetailFor !== sub.id) return;
+    box.innerHTML = `<h4 class="cov-detail-title">${where}</h4><p class="muted">Could not load the cleaners (${esc(err.message || 'network error')}).</p>`;
+  }
+}
+
+function covCleanerHTML(c) {
+  const badges = [
+    c.badges.id && 'ID', c.badges.police && (adminCountry === 'AU' ? 'Police check' : 'Criminal check'),
+    c.badges.insurance && 'Insured',
+  ].filter(Boolean);
+  const facts = [
+    c.rate != null ? `$${c.rate}/hr` : 'no rate',
+    c.reviews ? `★ ${c.rating.toFixed(1)} (${c.reviews})` : 'no reviews',
+    c.responseRate != null ? `${c.responseRate}% response` : `${c.enquiries} enquir${c.enquiries === 1 ? 'y' : 'ies'}`,
+    `covers ${c.areaCount} suburb${c.areaCount === 1 ? '' : 's'}`,
+    c.lastActive ? `active ${ago(c.lastActive)}` : null,
+    `joined ${fmtDate(c.joined)}`,
+  ].filter(Boolean);
+  return `<li class="cov-cleaner">
+    <div class="cov-cleaner-head">
+      <a href="/browse?cleaner=${encodeURIComponent(c.id)}" target="_blank" rel="noopener">${esc(c.business || c.name)}</a>
+      ${c.business ? `<span class="muted">${esc(c.name)}</span>` : ''}
+      ${badges.map((b) => `<span class="chip">${b}</span>`).join('')}
+    </div>
+    <p class="cov-cleaner-facts">${facts.map(esc).join(' · ')}${c.baseSuburb ? ` · based in ${esc(c.baseSuburb)}` : ''}</p>
+  </li>`;
 }
 
 async function loadStats() {
@@ -1168,12 +1222,21 @@ function chartHTML(series) {
     return { date: r.date, customers: cc, cleaners: kk };
   });
 
+  // The bottom panel is a rolling 7-day count rather than raw days: at a few
+  // signups a day the daily line is mostly 0s and 1s, which hides the trend it
+  // is there to show. Falls back to daily if the server sent no lead-in week
+  // (mid-deploy), because a rolling count without it would understate the
+  // first six days and draw growth that never happened.
+  const roll = rolling7(series, statsData.lead);
+
   return `
     <div class="sg-legend">
       ${SERIES.map((s) => `<span class="sg-key"><i style="background:${s.color}"></i>${s.label}</span>`).join('')}
     </div>
-    ${panelHTML(cum, 'Total on the platform', 'cum')}
-    ${panelHTML(series, 'New signups per day', 'new')}
+    ${panelHTML(cum, 'Total on the platform', 'cum', { zoom: true })}
+    ${roll
+      ? panelHTML(roll, 'New signups in the last 7 days (rolling)', 'new')
+      : panelHTML(series, 'New signups per day', 'new')}
     <div class="sg-xaxis"><span class="sg-xpad"></span><div class="sg-xlabels">${xLabelsHTML(series)}</div></div>
     <div class="sg-tip" id="sgTip" hidden></div>`;
 }
@@ -1189,14 +1252,59 @@ function niceTop(max) {
   return 10 * pow;
 }
 
-function panelHTML(rows, title, kind) {
-  const max = Math.max(1, ...rows.map((r) => Math.max(r.customers, r.cleaners)));
-  const top = niceTop(max);
-  const ticks = [top, top / 2, 0];
+// Rolling 7-day sums, one per day of `series`, using the six `lead` days before
+// it so the first point is a full week too. Null when there is no full lead.
+function rolling7(series, lead) {
+  if (!Array.isArray(lead) || lead.length < 6) return null;
+  const all = [...lead, ...series];
+  return series.map((r, i) => {
+    const week = all.slice(i, i + 7);
+    return {
+      date: r.date,
+      customers: week.reduce((n, d) => n + d.customers, 0),
+      cleaners: week.reduce((n, d) => n + d.cleaners, 0),
+    };
+  });
+}
+
+// A round tick step at or above `v`: 1, 2, 5 x 10^k. Never below 1 and never
+// 2.5 - these are head counts, so every tick label has to be a whole number.
+function niceStep(v) {
+  if (v <= 1) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const m of [1, 2, 5, 10]) if (m * pow >= v) return m * pow;
+  return 10 * pow;
+}
+
+// The y-axis for a panel. Counts start at zero. The running total is zoomed to
+// the range it actually covers in the window: from zero, a network that went
+// from 30 to 39 is a near-flat line along the top, and the growth this chart
+// exists to show disappears. Lines (not bars), and the ticks are labelled, so
+// a non-zero baseline reads honestly - the title says so as well.
+function yDomain(rows, zoom) {
+  const vals = rows.flatMap((r) => [r.customers, r.cleaners]);
+  const max = Math.max(1, ...vals);
+  if (!zoom) {
+    const top = niceTop(max);
+    return { lo: 0, hi: top, ticks: [top, top / 2, 0] };
+  }
+  const min = Math.min(...vals);
+  const step = niceStep(Math.max(max - min, 2) / 4);
+  const lo = Math.max(0, Math.floor(min / step) * step);
+  let hi = Math.ceil(max / step) * step;
+  if (hi === lo) hi = lo + step;
+  const ticks = [];
+  for (let t = hi; t >= lo - 1e-9; t -= step) ticks.push(t);
+  return { lo, hi, ticks };
+}
+
+function panelHTML(rows, title, kind, { zoom = false } = {}) {
+  const { lo, hi, ticks } = yDomain(rows, zoom);
+  if (zoom && lo > 0) title += ` (axis starts at ${lo})`;
   const n = rows.length;
   // One point would divide by zero; put it in the middle instead.
   const xAt = (i) => (n === 1 ? 50 : (i / (n - 1)) * 100);
-  const yAt = (v) => 100 - (v / top) * 100;
+  const yAt = (v) => 100 - ((v - lo) / (hi - lo)) * 100;
 
   const lines = SERIES.map((sr) => {
     const pts = rows.map((r, i) => `${xAt(i)},${yAt(r[sr.key])}`).join(' ');
@@ -1285,13 +1393,16 @@ function wireChartHover() {
     return { customers: cc, cleaners: kk };
   });
 
+  const roll = rolling7(series, statsData.lead);
+
   const show = (i, slot) => {
     const r = series[i];
     const t = cum[i];
     if (!r || !t) return;
+    const w = roll && roll[i];
     tip.innerHTML = `<strong>${esc(fmtDay(r.date))}</strong>` +
       SERIES.map((s) =>
-        `<span class="sg-tip-row"><i style="background:${s.color}"></i>${s.label}<b>+${r[s.key]}</b><em>${t[s.key]} total</em></span>`).join('');
+        `<span class="sg-tip-row"><i style="background:${s.color}"></i>${s.label}<b>+${r[s.key]}</b>${w ? `<em>${w[s.key]} in 7 days</em>` : ''}<em>${t[s.key]} total</em></span>`).join('');
     tip.hidden = false;
     const sr = slot.getBoundingClientRect();
     const br = card.getBoundingClientRect();

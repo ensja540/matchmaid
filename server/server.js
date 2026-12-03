@@ -13,7 +13,7 @@ import {
   sendVerificationDecisionEmail, sendVerificationPendingEmail,
   sendNudgeEmail, sendPreLaunchUpdateEmail, sendNewMessageEmail,
   sendReviewRequestEmail, sendCleanerReviewEmail, sendUnansweredEnquiryEmail, sendTryAnotherCleanerEmail, sendPasswordResetEmail,
-  sendUnreadReminderEmail,
+  sendUnreadReminderEmail, sendBookingNudgeEmail,
 } from './email.js';
 // The price floors live in their own module so the maintenance scripts can read
 // the same numbers this file enforces - importing server.js would start a
@@ -2092,7 +2092,9 @@ app.get('/api/admin/stats', async (req, res) => {
     const series = await query(
       `with span as (
          select generate_series(
-           (now() at time zone '${COUNTRIES[country].timezone}')::date - ($1::int - 1),
+           -- Six extra days before the window: the chart's rolling 7-day
+           -- count needs a full week behind its first day (returned as lead).
+           (now() at time zone '${COUNTRIES[country].timezone}')::date - ($1::int - 1 + 6),
            (now() at time zone '${COUNTRIES[country].timezone}')::date,
            interval '1 day'
          )::date as d
@@ -2285,7 +2287,9 @@ app.get('/api/admin/stats', async (req, res) => {
 
     res.json({
       days,
-      series: series.rows,
+      series: series.rows.slice(6),
+      // The six days before the window, for the rolling 7-day line only.
+      lead: series.rows.slice(0, 6),
       // The cumulative line starts here, not at zero.
       prior: prior.rows[0],
       totals: {
@@ -2431,6 +2435,60 @@ app.get('/api/admin/coverage', async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Could not load coverage.' });
+  }
+});
+
+// The cleaners behind one dot on the coverage map: everyone whose active
+// listing covers this suburb, with the same exclusions as the count on the dot
+// (so the list and the number always agree). Admin only - it names people and
+// shows how they are doing, which no public view does.
+app.get('/api/admin/coverage-suburb', async (req, res) => {
+  try {
+    if (!(await isAdmin(req.query.userId))) return res.status(403).json({ error: 'Not authorized.' });
+    const suburbId = Number(req.query.suburbId);
+    if (!Number.isInteger(suburbId)) return res.status(400).json({ error: 'suburbId is required.' });
+    const country = reqCountry(req);
+    const { rows } = await query(
+      `select cp.id, u.full_name, nullif(cp.business_name, '') as business_name,
+              cp.clean_rates, cp.hourly_rate_min, cp.avg_rating, cp.review_count,
+              cp.id_verified, cp.police_verified, cp.insurance_verified,
+              cp.created_at, bs.name as base_suburb,
+              (select count(*) from cleaner_service_areas x where x.cleaner_id = cp.id)::int as area_count
+         from cleaner_service_areas csa
+         join cleaner_profiles cp on cp.id = csa.cleaner_id
+         join users u on u.id = cp.user_id
+         left join suburbs bs on bs.id = cp.base_suburb_id
+        where csa.suburb_id = $1 and cp.listing_status = 'active'
+          and ${cpNotAdmin('cp', country)}
+        order by cp.review_count desc, u.full_name`,
+      [suburbId]
+    );
+    const sig = await rankingSignals(rows.map((r) => r.id));
+    res.json({
+      cleaners: rows.map((r) => {
+        const s = sig.get(r.id) || {};
+        const regular = Number(r.clean_rates?.regular);
+        return {
+          id: r.id,
+          name: r.full_name,
+          business: r.business_name,
+          rate: Number.isFinite(regular) && regular > 0 ? regular
+            : r.hourly_rate_min != null ? Number(r.hourly_rate_min) : null,
+          rating: Number(r.avg_rating) || 0,
+          reviews: r.review_count,
+          badges: { id: r.id_verified, police: r.police_verified, insurance: r.insurance_verified },
+          baseSuburb: r.base_suburb,
+          areaCount: r.area_count,
+          joined: r.created_at,
+          enquiries: s.enquiries || 0,
+          responseRate: (s.enquiries || 0) >= 3 ? Math.round((100 * s.replied) / s.enquiries) : null,
+          lastActive: s.lastActiveAt || null,
+        };
+      }),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Could not load the cleaners for that suburb.' });
   }
 });
 
@@ -3164,10 +3222,15 @@ app.get('/api/cleaner-profile', async (req, res) => {
       `select day_of_week, to_char(start_time,'HH24:MI') as start from availability_rules where cleaner_id = $1`,
       [id]
     );
+    // Reply speed and rate, same numbers and same thresholds as the search card.
+    const sig = (await rankingSignals([cp.id])).get(cp.id) || {};
     res.json({
       id: cp.id,
       name: cp.name,
       isBusiness: !!cp.is_business,
+      responseHours: (sig.replied || 0) >= 2 && sig.medianReplyHours != null
+        ? Math.round(sig.medianReplyHours * 10) / 10 : null,
+      responseRate: (sig.enquiries || 0) >= 3 ? Math.round((100 * sig.replied) / sig.enquiries) : null,
       bio: cp.bio || '',
       years: cp.years_experience,
       rateMin: cp.hourly_rate_min != null ? Number(cp.hourly_rate_min) : null,
@@ -4269,10 +4332,114 @@ async function sweepEnquiryChasers({ send = false } = {}) {
   return { ...report, dryRun: false };
 }
 
-// The customer's side of the same silence. Customers message one cleaner at a
-// time, so one who never replies leaves them waiting on a dead end. Two days
-// after their last word, with nothing back, they get one email pointing them at
-// other cleaners near them - once per thread, never repeated.
+// --- Lead rescue: don't let one slow cleaner kill the enquiry ------------------
+// Customers message one cleaner at a time, so one who is busy, full or slow
+// leaves the customer's intent sitting on a dead end. A few hours in (not days -
+// by then they have booked someone off another site), the customer is shown
+// three other cleaners who cover the same suburb: in their portal, on the
+// conversation, and once by email.
+//
+// RESCUE_AFTER_HOURS is the one number to tune. The email waits for waking
+// hours in the customer's own time zone; the portal panel shows whenever they
+// look.
+const RESCUE_AFTER_HOURS = 4;
+const RESCUE_MAX_DAYS = 14;
+const RESCUE_SHOW = 3;
+const WAKING_HOURS = [8, 20]; // local time, [from, to)
+
+function localHour(country, now = new Date()) {
+  const tz = (COUNTRIES[country] || COUNTRIES[DEFAULT_COUNTRY]).timezone;
+  return Number(new Intl.DateTimeFormat('en-NZ', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' }).format(now));
+}
+const inWakingHours = (country) => {
+  const h = localHour(country);
+  return h >= WAKING_HOURS[0] && h < WAKING_HOURS[1];
+};
+
+// A cleaner's own page on the right country's site: browse opens their profile
+// with the Contact button in reach.
+function cleanerUrlFor(country, cleanerId) {
+  const page = browseUrlFor({ country });
+  return `${page}?cleaner=${encodeURIComponent(cleanerId)}`;
+}
+
+// Up to `limit` other cleaners for this customer's job: active, priced at or
+// above the floor, covering the suburb and offering the clean type, not the
+// cleaner they are waiting on, and nobody they have already messaged. Ordered by
+// the same Recommended score search uses, minus anyone at capacity or busy.
+async function alternativesFor({ clientId, cleanerId, suburbId, serviceTypeId, country, limit = RESCUE_SHOW }) {
+  if (!suburbId) return [];
+  const { rows } = await query(
+    `select cp.id, ${PUBLIC_NAME('cp', 'u')} as name,
+            cp.clean_rates, cp.hourly_rate_min, cp.avg_rating, cp.review_count,
+            cp.id_verified, cp.police_verified, cp.insurance_verified,
+            cp.profile_photo_url is not null and cp.profile_photo_url <> '' as has_photo,
+            cp.bio, cp.created_at as listed_at,
+            (cp.featured_until is not null and cp.featured_until > now()) as is_featured,
+            (select count(*) from enquiries e2 where e2.cleaner_id = cp.id and e2.status = 'accepted'
+               and (e2.scheduled_on is null or e2.scheduled_on >= current_date))::int as active_load
+       from cleaner_profiles cp
+       join users u on u.id = cp.user_id
+       join cleaner_service_areas csa on csa.cleaner_id = cp.id and csa.suburb_id = $1
+      where cp.listing_status = 'active' and u.status = 'active'
+        and ${notAdminListing('cp')} and ${atOrAboveFloor('cp.hourly_rate_min', 'u')}
+        and cp.id <> $2
+        and ($3::int is null or exists (select 1 from cleaner_services cs
+                                         where cs.cleaner_id = cp.id and cs.service_type_id = $3))
+        and not exists (select 1 from conversations c2 where c2.client_id = $4 and c2.cleaner_id = cp.id)`,
+    [suburbId, cleanerId, serviceTypeId || null, clientId]
+  );
+  if (!rows.length) return [];
+  const [sig, globalMean, svc] = await Promise.all([
+    rankingSignals(rows.map((r) => r.id)),
+    platformMeanRating(),
+    serviceTypeId ? query('select slug from service_types where id = $1', [serviceTypeId]) : null,
+  ]);
+  const slug = svc?.rows[0]?.slug;
+  const rateKey = slug === 'end-of-tenancy' ? 'deep' : slug;
+  const now = new Date();
+  return rows
+    .map((r) => {
+      const s = sig.get(r.id) || {};
+      const exact = Number(r.clean_rates?.[rateKey]);
+      const rate = Number.isFinite(exact) && exact > 0 ? exact : r.hourly_rate_min != null ? Number(r.hourly_rate_min) : null;
+      const scored = scoreCleaner({
+        serviceFit: 1, availabilityFit: 0.6, budgetFit: null, rate: null, distanceKm: null,
+        avgRating: Number(r.avg_rating) || 0, reviewCount: r.review_count, completedCleans: s.completed || 0,
+        enquiries: s.enquiries || 0, replied: s.replied || 0, medianReplyHours: s.medianReplyHours,
+        hasPhoto: r.has_photo, bio: r.bio,
+        badges: { id: r.id_verified, police: r.police_verified, insurance: r.insurance_verified },
+        lastActiveAt: s.lastActiveAt, listedAt: r.listed_at, featured: r.is_featured, unactioned: s.unactioned || 0,
+      }, { globalMean, areaMedian: null, now });
+      return {
+        id: r.id, name: r.name, rate: rate != null ? Math.round(rate) : null,
+        rating: Number(r.avg_rating) || 0, reviews: r.review_count,
+        responseHours: (s.replied || 0) >= 2 && s.medianReplyHours != null ? s.medianReplyHours : null,
+        // A cleaner who is full or sitting on a pile of enquiries is the
+        // problem we are routing around, not the answer to it.
+        skip: Number(r.active_load) >= CAPACITY_LIMIT || scored.busy
+          || ((s.enquiries || 0) >= 3 && s.replied / s.enquiries < 0.5),
+        score: scored.score,
+      };
+    })
+    .filter((a) => !a.skip)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map(({ skip, score, ...a }) => a);
+}
+
+// "Usually replies within an hour" - same wording as the search cards.
+function replyLabelFor(h) {
+  if (h == null) return null;
+  if (h <= 1) return 'Usually replies within an hour';
+  if (h <= 4) return 'Usually replies within a few hours';
+  if (h <= 24) return 'Usually replies within a day';
+  return null;
+}
+
+// The customer's side of the cleaner's silence (or their "no"). One email per
+// thread, RESCUE_AFTER_HOURS after the customer's last message with nothing
+// back - or straight away once the cleaner declines - naming the alternatives.
 //
 // Not gated on the cleaner's listing being active, unlike the chaser: a cleaner
 // who has paused since is even less likely to answer, which is more reason to
@@ -4281,15 +4448,14 @@ async function sweepEnquiryChasers({ send = false } = {}) {
 // Skipped if they have already messaged someone else since - they've moved on
 // without us. And capped at a fortnight, so the first run doesn't dig up threads
 // that went quiet long ago and tell people something they settled weeks back.
-const REDIRECT_AFTER_DAYS = 2;
-const REDIRECT_MAX_DAYS = 14;
-
 async function sweepCustomerRedirects({ send = false } = {}) {
   const { rows } = await query(
-    `select c.id as conversation_id, clu.id as user_id, clu.email, clu.full_name, clu.country,
+    `select c.id as conversation_id, c.client_id, c.cleaner_id,
+            clu.id as user_id, clu.email, clu.full_name, clu.country,
             coalesce(nullif(cp.business_name, ''), mu.full_name) as cleaner_name,
-            st.slug as service, s.name as suburb,
-            extract(epoch from (now() - last_in.sent_at)) / 86400 as waiting_days
+            st.slug as service, e.service_type_id, s.id as suburb_id, s.name as suburb,
+            coalesce(e.status, 'new') = 'declined' as declined,
+            extract(epoch from (now() - last_in.sent_at)) / 3600 as waiting_hours
        from conversations c
        join cleaner_profiles cp on cp.id = c.cleaner_id
        join users mu on mu.id = cp.user_id
@@ -4306,49 +4472,81 @@ async function sweepCustomerRedirects({ send = false } = {}) {
        ) last_in on true
       where clu.status = 'active' and clu.removed_at is null and not clu.nudge_opt_out
         and c.customer_redirected_at is null
-        and coalesce(e.status, 'new') not in ('declined', 'closed', 'completed', 'accepted')
-        and last_in.sent_at < now() - make_interval(days => $1)
         and last_in.sent_at > now() - make_interval(days => $2)
-        -- Same test as the chaser: the cleaner has said nothing of their own.
-        and not exists (
-          select 1 from messages m
-           where m.conversation_id = c.id and m.sender_user_id = mu.id
-             and coalesce(m.kind, 'text') = 'text')
+        and (
+          -- They said no: no reason to make the customer wait out the clock.
+          -- Recent declines only, so the first run doesn't send "can't take
+          -- it" about a no the customer saw in their portal a week ago.
+          (coalesce(e.status, 'new') = 'declined' and e.responded_at > now() - interval '2 days')
+          or (
+            coalesce(e.status, 'new') not in ('closed', 'completed', 'accepted')
+            and last_in.sent_at < now() - make_interval(hours => $1)
+            -- Same test as the chaser: the cleaner has said nothing of their own.
+            and not exists (
+              select 1 from messages m
+               where m.conversation_id = c.id and m.sender_user_id = mu.id
+                 and coalesce(m.kind, 'text') = 'text')
+          )
+        )
         -- Already talking to another cleaner since? Then they don't need telling.
         and not exists (
           select 1 from messages m
             join conversations c2 on c2.id = m.conversation_id
            where c2.client_id = c.client_id and c2.id <> c.id
              and m.sender_user_id = clu.id and m.sent_at > last_in.sent_at)`,
-    [REDIRECT_AFTER_DAYS, REDIRECT_MAX_DAYS]
+    [RESCUE_AFTER_HOURS, RESCUE_MAX_DAYS]
   );
 
+  // Waking hours only: "haven't heard back?" at 3am reads as a nag, and the
+  // next hourly run picks it up in the morning.
+  const awake = rows.filter((r) => inWakingHours(r.country));
   const report = {
-    due: rows.length,
+    due: awake.length,
+    waitingForMorning: rows.length - awake.length,
     sent: 0,
     failed: [],
-    threads: rows.map((r) => ({
+    threads: awake.map((r) => ({
       customer: r.full_name,
       cleaner: r.cleaner_name,
-      waitingDays: Math.floor(Number(r.waiting_days) || 0),
+      declined: r.declined,
+      waitingHours: Math.floor(Number(r.waiting_hours) || 0),
     })),
   };
-  if (!send || !rows.length) return { ...report, dryRun: !send };
+  if (!send || !awake.length) return { ...report, dryRun: !send };
   if (!emailEnabled()) {
     return { ...report, dryRun: false, error: 'RESEND_API_KEY is not set, so nothing would be delivered.' };
   }
 
-  for (const r of rows) {
+  for (const r of awake) {
+    const alts = await alternativesFor({
+      clientId: r.client_id, cleanerId: r.cleaner_id, suburbId: r.suburb_id,
+      serviceTypeId: r.service_type_id, country: r.country,
+    });
     const res = await sendTryAnotherCleanerEmail({
       to: r.email,
       name: r.full_name,
       cleanerName: r.cleaner_name,
-      waitingDays: Math.floor(Number(r.waiting_days) || 0),
+      waitingHours: Number(r.waiting_hours) || 0,
+      declined: r.declined,
+      suburb: r.suburb,
+      alternatives: alts.map((a) => ({
+        ...a, replyLabel: replyLabelFor(a.responseHours), url: cleanerUrlFor(r.country, a.id),
+      })),
       browseUrl: browseUrlFor(r),
       unsubUrl: unsubUrlFor(r.user_id),
       country: r.country,
     });
-    // Marked only once it has gone, so a failed send is retried tomorrow.
+    // The portal shows the same three on the conversation (see
+    // /api/conversation-alternatives); the alert just brings them back to it.
+    if ((await notifyChannel(r.user_id)) !== 'email') {
+      await sendPush(r.user_id, {
+        title: 'Match Maid',
+        body: r.declined ? 'Your cleaner can’t take this one - see others near you' : 'Haven’t heard back? See other cleaners near you',
+        url: `/customer?c=${r.conversation_id}`,
+        tag: `rescue-${r.conversation_id}`,
+      }, { kind: 'lead_rescue', conversationId: r.conversation_id });
+    }
+    // Marked only once it has gone, so a failed send is retried next run.
     if (res && res.ok) {
       await query('update conversations set customer_redirected_at = now() where id = $1', [r.conversation_id]);
       report.sent += 1;
@@ -4358,6 +4556,179 @@ async function sweepCustomerRedirects({ send = false } = {}) {
   }
   return { ...report, dryRun: false };
 }
+
+// The portal's version of the rescue: shown on the conversation itself while the
+// customer is looking at it, so they don't have to wait for the email. Same
+// rules - RESCUE_AFTER_HOURS of silence, or a decline - and the same cleaners.
+app.get('/api/conversation-alternatives', async (req, res) => {
+  try {
+    const { userId, conversationId } = req.query;
+    if (!UUID_RE.test(String(conversationId || '')) || !UUID_RE.test(String(userId || '')))
+      return res.status(400).json({ error: 'userId and conversationId are required.' });
+    const convo = await clientOnConversation(conversationId, userId);
+    if (!convo) return res.status(404).json({ error: 'Conversation not found.' });
+    const { rows: [t] } = await query(
+      `select e.status, e.suburb_id, e.service_type_id, s.name as suburb, u.country,
+              coalesce(nullif(cp.business_name, ''), split_part(trim(mu.full_name), ' ', 1)) as cleaner_name,
+              extract(epoch from (now() - (select max(m.sent_at) from messages m
+                 where m.conversation_id = c.id and m.sender_user_id = u.id
+                   and coalesce(m.kind, 'text') = 'text'))) / 3600 as waiting_hours,
+              exists (select 1 from messages m where m.conversation_id = c.id
+                       and m.sender_user_id = cp.user_id and coalesce(m.kind, 'text') = 'text') as cleaner_replied
+         from conversations c
+         join cleaner_profiles cp on cp.id = c.cleaner_id
+         join users mu on mu.id = cp.user_id
+         join client_profiles lp on lp.id = c.client_id
+         join users u on u.id = lp.user_id
+         left join enquiries e on e.id = c.enquiry_id
+         left join suburbs s on s.id = coalesce(e.suburb_id, lp.default_suburb_id)
+        where c.id = $1`,
+      [conversationId]
+    );
+    const declined = t?.status === 'declined';
+    const stalled = t && !t.cleaner_replied && !['accepted', 'closed'].includes(t.status)
+      && Number(t.waiting_hours) >= RESCUE_AFTER_HOURS && Number(t.waiting_hours) < RESCUE_MAX_DAYS * 24;
+    if (!t || !(declined || stalled)) return res.json({ show: false });
+    const alts = await alternativesFor({
+      clientId: convo.client_id, cleanerId: convo.cleaner_id, suburbId: t.suburb_id,
+      serviceTypeId: t.service_type_id, country: t.country,
+    });
+    res.json({
+      show: true, declined, suburb: t.suburb, cleanerName: t.cleaner_name,
+      waitingHours: Math.floor(Number(t.waiting_hours) || 0),
+      alternatives: alts.map((a) => ({ ...a, replyLabel: replyLabelFor(a.responseHours) })),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Could not load other cleaners.' });
+  }
+});
+
+// --- Booking nudges: talking, but nothing booked --------------------------------
+// The cleaner has replied, a day has passed, and no date is agreed. Each side
+// gets one nudge per conversation pointing at the booking bar: the customer
+// "Ready to lock in a time?", the cleaner "Propose a time". If a date is already
+// proposed, the side it is waiting on is asked to confirm it instead, and the
+// side that proposed it is left alone - they have done their part.
+//
+// Skipped for anyone with unread messages in the thread: the unread reminder
+// covers that, and two emails about one conversation is one too many.
+const BOOKING_NUDGE_AFTER_HOURS = 24;
+const BOOKING_NUDGE_MAX_DAYS = 14;
+
+let bookingNudgeSchema = null;
+function ensureBookingNudgeSchema() {
+  bookingNudgeSchema ??= (async () => {
+    await query('alter table conversations add column if not exists booking_nudged_client_at timestamptz');
+    await query('alter table conversations add column if not exists booking_nudged_cleaner_at timestamptz');
+  })().catch((err) => { bookingNudgeSchema = null; throw err; });
+  return bookingNudgeSchema;
+}
+
+async function sweepBookingNudges({ send = false } = {}) {
+  await ensureBookingNudgeSchema();
+  const { rows } = await query(
+    `with t as (
+       select c.id as conversation_id, e.id as enquiry_id,
+              to_char(e.proposed_date, 'Dy DD Mon') as proposed_label, e.proposed_by,
+              cp.user_id as cleaner_user_id, lp.user_id as client_user_id,
+              c.booking_nudged_client_at, c.booking_nudged_cleaner_at,
+              (select min(m.sent_at) from messages m where m.conversation_id = c.id
+                 and m.sender_user_id = cp.user_id and coalesce(m.kind, 'text') = 'text') as first_reply
+         from conversations c
+         join enquiries e on e.id = c.enquiry_id
+         join cleaner_profiles cp on cp.id = c.cleaner_id
+         join client_profiles lp on lp.id = c.client_id
+        where e.status in ('new', 'responded') and e.scheduled_on is null
+     ),
+     sides as (
+       select t.*, 'client' as side, t.client_user_id as user_id, t.cleaner_user_id as other_user_id,
+              t.booking_nudged_client_at as nudged_at
+         from t
+       union all
+       select t.*, 'cleaner', t.cleaner_user_id, t.client_user_id, t.booking_nudged_cleaner_at
+         from t
+     )
+     select s.conversation_id, s.side, s.proposed_label,
+            s.proposed_label is not null and s.proposed_by = s.other_user_id as proposed_by_them,
+            s.proposed_label is not null and s.proposed_by = s.user_id as proposed_by_me,
+            u.id as user_id, u.email, u.full_name, u.country,
+            case when s.side = 'client'
+                 then (select coalesce(nullif(cp2.business_name, ''), split_part(trim(o.full_name), ' ', 1))
+                         from cleaner_profiles cp2 where cp2.user_id = o.id)
+                 else split_part(trim(o.full_name), ' ', 1) end as other_name
+       from sides s
+       join users u on u.id = s.user_id
+       join users o on o.id = s.other_user_id
+      where s.first_reply is not null
+        and s.first_reply < now() - make_interval(hours => $1)
+        and s.first_reply > now() - make_interval(days => $2)
+        and s.nudged_at is null
+        and u.status = 'active' and u.removed_at is null and not u.nudge_opt_out
+        and not exists (select 1 from messages m where m.conversation_id = s.conversation_id
+                         and m.sender_user_id <> s.user_id and m.read_at is null)`,
+    [BOOKING_NUDGE_AFTER_HOURS, BOOKING_NUDGE_MAX_DAYS]
+  );
+  // The side that proposed a date has done its part; waking hours only.
+  const due = rows.filter((r) => !r.proposed_by_me && inWakingHours(r.country));
+  const report = {
+    due: due.length, sent: 0, failed: [],
+    threads: due.map((r) => ({ to: r.side, name: r.full_name, proposed: r.proposed_label || null })),
+  };
+  if (!send || !due.length) return { ...report, dryRun: !send };
+  if (!emailEnabled()) return { ...report, dryRun: false, error: 'RESEND_API_KEY is not set, so nothing would be delivered.' };
+
+  for (const r of due) {
+    const toCleaner = r.side === 'cleaner';
+    const portal = `${toCleaner ? '/maid' : '/customer'}?c=${r.conversation_id}`;
+    const res = await sendBookingNudgeEmail({
+      to: r.email, name: r.full_name, otherName: r.other_name, toCleaner,
+      proposedLabel: r.proposed_label, proposedByThem: r.proposed_by_them,
+      portal, unsubUrl: unsubUrlFor(r.user_id), country: r.country,
+    });
+    await logNotification({
+      userId: r.user_id, channel: 'email', kind: 'booking_nudge', conversationId: r.conversation_id,
+      status: res?.ok ? 'sent' : 'failed', detail: res?.ok ? null : JSON.stringify(res),
+    });
+    if ((await notifyChannel(r.user_id)) !== 'email') {
+      await sendPush(r.user_id, {
+        title: 'Match Maid',
+        body: r.proposed_by_them ? 'A date has been suggested - tap to confirm' : 'Ready to lock in a time? Tap to propose a date',
+        url: portal,
+        tag: `booking-${r.conversation_id}`,
+      }, { kind: 'booking_nudge', conversationId: r.conversation_id });
+    }
+    if (res && res.ok) {
+      const col = toCleaner ? 'booking_nudged_cleaner_at' : 'booking_nudged_client_at';
+      await query(`update conversations set ${col} = now() where id = $1`, [r.conversation_id]);
+      report.sent += 1;
+    } else {
+      report.failed.push({ to: r.side, name: r.full_name, res });
+    }
+  }
+  return { ...report, dryRun: false };
+}
+
+// The time-sensitive sweeps, run hourly through the day (lead-rescue.yml): the
+// rescue has to land within hours to be worth anything, which a once-a-morning
+// run can't do. Dry run unless ?send=1.
+app.post('/api/tasks/lead-rescue', async (req, res) => {
+  if (!process.env.CRON_SECRET)
+    return res.status(503).json({ error: 'CRON_SECRET is not set on this server.' });
+  if (!cronAuthorised(req)) return res.status(403).json({ error: 'Forbidden.' });
+  const send = String(req.query.send ?? req.body?.send ?? '') === '1';
+  const out = {};
+  // Separate tries: one failing must not hide the other's report.
+  try {
+    out.rescues = await sweepCustomerRedirects({ send });
+    console.log(`lead rescue: ${out.rescues.due} due, ${out.rescues.sent} sent${out.rescues.dryRun ? ' (dry run)' : ''}`);
+  } catch (err) { console.error('[lead rescue]', err); out.rescues = { error: 'Could not run lead rescue.' }; }
+  try {
+    out.bookingNudges = await sweepBookingNudges({ send });
+    console.log(`booking nudges: ${out.bookingNudges.due} due, ${out.bookingNudges.sent} sent${out.bookingNudges.dryRun ? ' (dry run)' : ''}`);
+  } catch (err) { console.error('[booking nudges]', err); out.bookingNudges = { error: 'Could not run booking nudges.' }; }
+  res.json({ dryRun: !send, ...out });
+});
 
 // Reminds anyone - cleaner or customer - who has left messages unread for over
 // a day. The new-message alert fires once, at send time; if that one is missed,
@@ -4502,9 +4873,11 @@ app.post('/api/tasks/enquiry-chasers', async (req, res) => {
     const send = String(req.query.send ?? req.body?.send ?? '') === '1';
     const report = await sweepEnquiryChasers({ send });
     console.log(`enquiry chasers: ${report.unanswered} unanswered, ${report.due} due, ${report.sent} sent${report.dryRun ? ' (dry run)' : ''}`);
-    const customers = await sweepCustomerRedirects({ send });
-    console.log(`customer redirects: ${customers.due} due, ${customers.sent} sent${customers.dryRun ? ' (dry run)' : ''}`);
-    // Its own try: a failure here must not hide the two reports above.
+    // The customer redirect ("haven't heard back?") moved to the hourly
+    // /api/tasks/lead-rescue: hours matter there, and a 7am run is outside the
+    // waking-hours window it sends in anyway.
+    const customers = { movedTo: '/api/tasks/lead-rescue' };
+    // Its own try: a failure here must not hide the report above.
     let unread;
     try {
       unread = await sweepUnreadReminders({ send });
